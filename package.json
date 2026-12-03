@@ -1,0 +1,23 @@
+{
+  "name": "pippo",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @pippo/web --filter @pippo/api dev",
+    "dev:web": "pnpm --filter @pippo/web dev",
+    "dev:api": "pnpm --filter @pippo/api dev",
+    "build": "pnpm --recursive build",
+    "typecheck": "pnpm --recursive typecheck",
+    "lint": "pnpm --recursive lint",
+    "db:generate": "pnpm --filter @pippo/api db:generate",
+    "db:migrate": "pnpm --filter @pippo/api db:migrate",
+    "db:studio": "pnpm --filter @pippo/api db:studio"
+  },
+  "devDependencies": {
+    "@eslint/eslintrc": "^3.3.1",
+    "@types/node": "^22.19.1",
+    "eslint": "^9.39.1",
+    "typescript": "^5.9.3"
+  }
+}

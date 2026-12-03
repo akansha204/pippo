@@ -1,0 +1,28 @@
+{
+  "name": "@pippo/api",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc --noEmit",
+    "start": "tsx src/index.ts",
+    "lint": "eslint src",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:studio": "drizzle-kit studio"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.5",
+    "@neondatabase/serverless": "^1.0.2",
+    "drizzle-orm": "^0.44.5",
+    "hono": "^4.10.4",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@pippo/typescript-config": "workspace:*",
+    "@types/ws": "^8.18.1",
+    "drizzle-kit": "^0.31.6",
+    "tsx": "^4.20.6"
+  }
+}
