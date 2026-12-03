@@ -1,9 +1,11 @@
+import Link from "next/link";
+
 export default function Home() {
   return (
     <main className="min-h-screen px-6 py-12 sm:px-10">
       <div className="mx-auto max-w-5xl">
         <header className="mb-12 flex items-center justify-between">
-          <a href="/" className="text-2xl font-bold tracking-tight">pippo<span className="text-indigo-600">.</span></a>
+          <Link href="/" className="text-2xl font-bold tracking-tight">pippo<span className="text-indigo-600">.</span></Link>
           <span className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-500">Lead qualification workspace</span>
         </header>
         <section className="rounded-3xl border border-slate-200 bg-white p-8 shadow-sm sm:p-12">

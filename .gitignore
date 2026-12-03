@@ -2,11 +2,13 @@ node_modules/
 .next/
 out/
 build/
+**/dist/
 coverage/
 .env
 .env.*
 !.env.example
 *.log
+*.tsbuildinfo
 .DS_Store
 pnpm-debug.log*
-**/drizzle/
+.neon

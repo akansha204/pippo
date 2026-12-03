@@ -19,5 +19,9 @@
     "@types/node": "^22.19.1",
     "eslint": "^9.39.1",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.14",
+    "@neon/env": "^2.1.17"
   }
 }

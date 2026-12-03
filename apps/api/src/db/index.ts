@@ -1,11 +1,13 @@
-import { Pool, neonConfig } from "@neondatabase/serverless";
-import { drizzle } from "drizzle-orm/neon-serverless";
-import { WebSocket } from "ws";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
 
-const connectionString = process.env.DATABASE_URL;
+export function createDatabase(connectionString: string) {
+  const pool = new Pool({
+    connectionString,
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+  });
 
-if (connectionString) neonConfig.webSocketConstructor = WebSocket;
-
-export const db = connectionString
-  ? drizzle(new Pool({ connectionString }))
-  : null;
+  return { db: drizzle(pool), pool };
+}
