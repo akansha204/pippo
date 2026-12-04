@@ -8,6 +8,8 @@ Pippo is a lead qualification app built with a Next.js dashboard, a separate Nod
 flowchart LR
     U[User] --> W[Next.js dashboard]
     W --> A[Hono API on Node.js]
+    W --> P[Next.js scoring proxy]
+    P --> A
     A --> D[(Neon PostgreSQL)]
     A --> Q[Background processing worker]
     Q --> D
@@ -37,5 +39,7 @@ Requirements: Node.js 20+, pnpm 11.25.0, and a Neon PostgreSQL project.
    ```
 
 4. Open <http://localhost:3000>. The dashboard uses the API at <http://localhost:4000>. To run them separately, use `pnpm dev:web` and `pnpm dev:api` in two terminals.
+
+For a Vercel deployment, set `NEXT_PUBLIC_API_URL` to the Railway API URL. Also set `COMPANY_FIT_ACTION_TOKEN` as a server-only Vercel environment variable with the same value configured on Railway (and optionally `TITLE_FIT_ACTION_TOKEN` if using a separate title-fit token). The dashboard sends scoring actions through Next.js server routes, which add the token before forwarding to the API. Do not use a `NEXT_PUBLIC_` prefix for either token.
 
 `pnpm build`, `pnpm typecheck`, and `pnpm lint` check the project.

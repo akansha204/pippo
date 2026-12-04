@@ -115,7 +115,6 @@ export default function Home() {
   const [promptDrafts, setPromptDrafts] = useState<PromptDrafts>({ campaignId: "", companyFitPrompt: "", titleFitPrompt: "" });
   const [promptBusy, setPromptBusy] = useState(false);
   const [promptNotice, setPromptNotice] = useState("");
-  const [fitToken, setFitToken] = useState("");
   const [fitBusy, setFitBusy] = useState(false);
   const [fitNotice, setFitNotice] = useState("");
   const [confirmationStage, setConfirmationStage] = useState<"company_fit" | "title_fit" | null>(null);
@@ -349,17 +348,10 @@ export default function Home() {
 
   async function startCompanyFit() {
     if (!selected) return;
-    if (!fitToken.trim()) {
-      setFitNotice("Enter the company-fit action token configured on the API.");
-      return;
-    }
     setFitBusy(true);
     setFitNotice("");
     try {
-      const response = await fetch(`${apiUrl}/api/campaigns/${selected.campaign.id}/company-fit`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${fitToken}` },
-      });
+      const response = await fetch(`/api/campaigns/${selected.campaign.id}/company-fit`, { method: "POST" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? "Could not start company fit.");
       setFitNotice("Company-fit job queued. Decisions are saved in batches.");
@@ -373,17 +365,10 @@ export default function Home() {
 
   async function startTitleFit() {
     if (!selected) return;
-    if (!fitToken.trim()) {
-      setTitleFitNotice("Enter the qualification action token shown above.");
-      return;
-    }
     setTitleFitBusy(true);
     setTitleFitNotice("");
     try {
-      const response = await fetch(`${apiUrl}/api/campaigns/${selected.campaign.id}/title-fit`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${fitToken}` },
-      });
+      const response = await fetch(`/api/campaigns/${selected.campaign.id}/title-fit`, { method: "POST" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? "Could not start title fit.");
       setTitleFitNotice("Title-fit job queued. Decisions are saved in batches.");
@@ -502,8 +487,7 @@ export default function Home() {
           <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">Company fit</h3><p className="mt-1 text-xs leading-5 text-slate-500">Compare each remaining company with the campaign ICP. Results are saved in batches of up to 20.</p></div>{selected.job?.stage === "company_fit" && <Status value={selected.job.status} />}</div>
           {(selected.job?.status === "completed" || selected.job?.stage === "company_fit") && readyLeads > 0 ? <>
             <div className="mt-4 grid grid-cols-3 gap-2"><div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-700">Fit</p><p className="mt-1 text-xl font-semibold text-emerald-800">{companyFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-600">No fit</p><p className="mt-1 text-xl font-semibold text-slate-800">{companyNoFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-indigo-50 p-3"><p className="text-xs text-indigo-700">Pending</p><p className="mt-1 text-xl font-semibold text-indigo-800">{companyFitPending.toLocaleString()}</p></div></div>
-            <label className="mt-4 block"><span className="text-xs font-medium text-slate-700">Qualification action token</span><input type="password" autoComplete="new-password" value={fitToken} onChange={(event) => setFitToken(event.target.value)} placeholder="API COMPANY_FIT_ACTION_TOKEN" className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" /></label>
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="max-w-xs text-xs leading-5 text-slate-500">Company names/domains and available industry, size, location, and description facts go to your configured LLM provider. The token stays in this page session.</p><button type="button" disabled={!companyFitReady || !companyFitPending || promptDraftIsDirty || !fitToken.trim() || fitBusy} onClick={() => setConfirmationStage("company_fit")} className="rounded-lg bg-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">{fitBusy ? "Starting…" : selected.job?.stage === "company_fit" && ["queued", "running", "paused"].includes(selected.job.status) ? "Company fit in progress" : "Run company fit"}</button></div>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="max-w-xs text-xs leading-5 text-slate-500">Company names/domains and available industry, size, location, and description facts go to your configured LLM provider.</p><button type="button" disabled={!companyFitReady || !companyFitPending || promptDraftIsDirty || fitBusy} onClick={() => setConfirmationStage("company_fit")} className="rounded-lg bg-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">{fitBusy ? "Starting…" : selected.job?.stage === "company_fit" && ["queued", "running", "paused"].includes(selected.job.status) ? "Company fit in progress" : "Run company fit"}</button></div>
             {promptDraftIsDirty && <p className="mt-2 text-xs text-amber-700">Save prompt edits before starting company fit.</p>}
           </> : selected.job?.status !== "completed" ? <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">Company fit becomes available after preprocessing completes.</p> : <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">No preprocessed leads are waiting for company fit.</p>}
           {fitNotice && <p className={`mt-3 text-xs ${fitNotice.includes("required") || fitNotice.includes("Could not") || fitNotice.includes("Configure") ? "text-rose-700" : "text-emerald-700"}`}>{fitNotice}</p>}
@@ -512,7 +496,7 @@ export default function Home() {
           <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">Title fit</h3><p className="mt-1 text-xs leading-5 text-slate-500">Evaluate job titles only for leads whose companies passed company fit. Results are saved in batches of up to 20.</p></div>{selected.job?.stage === "title_fit" && <Status value={selected.job.status} />}</div>
           {!hasCompanyFitResults ? <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">Title fit becomes available after company-fit scoring completes.</p> : <>
             <div className="mt-4 grid grid-cols-3 gap-2"><div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-700">Fit</p><p className="mt-1 text-xl font-semibold text-emerald-800">{titleFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-600">No fit</p><p className="mt-1 text-xl font-semibold text-slate-800">{titleNoFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-indigo-50 p-3"><p className="text-xs text-indigo-700">Pending</p><p className="mt-1 text-xl font-semibold text-indigo-800">{titleFitPending.toLocaleString()}</p></div></div>
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="max-w-xs text-xs leading-5 text-slate-500">Only job titles and the title-fit prompt are sent to your LLM provider. Contact names and email addresses stay in Pippo.</p><button type="button" disabled={titleFitPending === 0 || promptDraftIsDirty || !fitToken.trim() || titleFitBusy || ["queued", "running", "paused"].includes(selected.job?.status ?? "")} onClick={() => setConfirmationStage("title_fit")} className="rounded-lg bg-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">{titleFitBusy ? "Starting…" : selected.job?.stage === "title_fit" && ["queued", "running", "paused"].includes(selected.job.status) ? "Title fit in progress" : "Run title fit"}</button></div>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="max-w-xs text-xs leading-5 text-slate-500">Only job titles and the title-fit prompt are sent to your LLM provider. Contact names and email addresses stay in Pippo.</p><button type="button" disabled={titleFitPending === 0 || promptDraftIsDirty || titleFitBusy || ["queued", "running", "paused"].includes(selected.job?.status ?? "")} onClick={() => setConfirmationStage("title_fit")} className="rounded-lg bg-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">{titleFitBusy ? "Starting…" : selected.job?.stage === "title_fit" && ["queued", "running", "paused"].includes(selected.job.status) ? "Title fit in progress" : "Run title fit"}</button></div>
             {titleFitNotice && <p className={`mt-3 text-xs ${titleFitNotice.includes("required") || titleFitNotice.includes("Could not") || titleFitNotice.includes("Enter") ? "text-rose-700" : "text-emerald-700"}`}>{titleFitNotice}</p>}
           </>}
         </section>
