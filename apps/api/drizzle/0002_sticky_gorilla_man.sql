@@ -1,0 +1,1 @@
+ALTER TYPE "public"."processing_stage" ADD VALUE 'prompt_generation' BEFORE 'company_fit';
