@@ -53,6 +53,10 @@ Generate a token with `openssl rand -hex 32` and place it in `.env`; do not comm
 
 Jobs can be paused and resumed at batch boundaries. A failed job can be retried; already classified rows are retained and only pending rows are sent again. If the API restarts, interrupted jobs are requeued and resume from pending rows. Company-fit reasons are stored per lead in the database.
 
+## Phase 5: title fit
+
+After company fit completes, users can start title-fit scoring for leads whose companies were marked fit. The background worker sends only each job title and the saved title-fit prompt to the configured provider; it does not send contact names or email addresses. Missing titles are marked no-fit without an LLM request. Decisions and reasons are saved to Neon in resumable batches of up to 20. The same `COMPANY_FIT_ACTION_TOKEN` authorizes both user-triggered fit jobs, and the dashboard asks for confirmation before starting title-fit requests.
+
 ### API endpoints
 
 - `GET /health` and `GET /health/database` — API liveness and database readiness.
@@ -62,6 +66,7 @@ Jobs can be paused and resumed at batch boundaries. A failed job can be retried;
 - `PATCH /api/campaigns/:id/prompts` — save both edited qualification prompts.
 - `POST /api/campaigns/:id/prompts/regenerate` — rebuild both prompts from the stored ICP.
 - `POST /api/campaigns/:id/company-fit` — queue company-fit scoring; requires `Authorization: Bearer <COMPANY_FIT_ACTION_TOKEN>`.
+- `POST /api/campaigns/:id/title-fit` — queue title-fit scoring for company-fit leads; requires the same bearer token.
 - `POST /api/campaigns/:id/pause` and `/resume` — pause or resume the active campaign job.
 
 Use the scripts `pnpm dev:web`, `pnpm dev:api`, `pnpm build`, `pnpm typecheck`, `pnpm lint`, `pnpm db:generate`, and `pnpm db:migrate` as needed.
