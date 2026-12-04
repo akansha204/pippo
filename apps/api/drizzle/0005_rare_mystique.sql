@@ -1,0 +1,1 @@
+ALTER TABLE "leads" ADD COLUMN "post_fit_checked" boolean DEFAULT false NOT NULL;
