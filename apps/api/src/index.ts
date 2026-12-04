@@ -238,7 +238,13 @@ app.post("/api/campaigns/:id/title-fit", async (c) => {
   }).from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)).limit(1);
   if (!campaign) return c.json({ error: "Campaign not found." }, 404);
   if (!campaign.titleFitPrompt?.trim()) return c.json({ error: "Save a title-fit prompt before running title fit." }, 409);
-  if (!campaign.counts || !Object.hasOwn(campaign.counts, "companyFit") || !Object.hasOwn(campaign.counts, "companyNoFit")) {
+  const [companyFitJob] = await db.select({ id: schema.processingJobs.id })
+    .from(schema.processingJobs).where(and(
+      eq(schema.processingJobs.campaignId, campaignId),
+      eq(schema.processingJobs.status, "completed"),
+      sql`${schema.processingJobs.counts} ? 'companyFit'`,
+    )).limit(1);
+  if (!companyFitJob) {
     return c.json({ error: "Complete company fit before running title fit." }, 409);
   }
   const [activeJob] = await db.select({ id: schema.processingJobs.id })
@@ -268,6 +274,142 @@ app.post("/api/campaigns/:id/title-fit", async (c) => {
   await db.update(schema.campaigns).set({ status: "queued", updatedAt: new Date() })
     .where(eq(schema.campaigns.id, campaignId));
   return c.json({ job }, 202);
+});
+
+app.post("/api/campaigns/:id/post-fit-checks", async (c) => {
+  const campaignId = c.req.param("id");
+  const [campaign] = await db.select({ id: schema.campaigns.id, counts: schema.campaigns.counts })
+    .from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)).limit(1);
+  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+  const [titleFitJob] = await db.select({ id: schema.processingJobs.id })
+    .from(schema.processingJobs).where(and(
+      eq(schema.processingJobs.campaignId, campaignId),
+      eq(schema.processingJobs.status, "completed"),
+      sql`${schema.processingJobs.counts} ? 'titleFit'`,
+    )).limit(1);
+  if (!titleFitJob) {
+    return c.json({ error: "Complete title fit before running post-fit checks." }, 409);
+  }
+  const [activeJob] = await db.select({ id: schema.processingJobs.id })
+    .from(schema.processingJobs).where(and(
+      eq(schema.processingJobs.campaignId, campaignId),
+      sql`${schema.processingJobs.status} in ('queued', 'running', 'paused')`,
+    )).limit(1);
+  if (activeJob) return c.json({ error: "A campaign job is already queued or running." }, 409);
+  const [latestJob] = await db.select({ status: schema.processingJobs.status, stage: schema.processingJobs.stage })
+    .from(schema.processingJobs).where(eq(schema.processingJobs.campaignId, campaignId))
+    .orderBy(desc(schema.processingJobs.createdAt)).limit(1);
+  const [pending] = await db.select({ count: sql<number>`count(*)::int` }).from(schema.leads)
+    .where(and(
+      eq(schema.leads.campaignId, campaignId),
+      eq(schema.leads.companyFit, "fit"),
+      eq(schema.leads.titleFit, "fit"),
+      eq(schema.leads.postFitChecked, false),
+      sql`${schema.leads.dropReason} is null`,
+    ));
+  const totalRows = Number(pending.count);
+  if (!totalRows && campaign.counts && Object.hasOwn(campaign.counts, "qualified")
+    && !(latestJob?.status === "failed" && latestJob.stage === "post_fit_checks")) {
+    return c.json({ error: "Post-fit checks have already completed." }, 409);
+  }
+  const [job] = await db.insert(schema.processingJobs).values({
+    campaignId,
+    status: "queued",
+    stage: "post_fit_checks",
+    batchSize: 100,
+    totalRows,
+    lastCompletedRow: 0,
+    counts: {},
+  }).returning();
+  await db.update(schema.campaigns).set({ status: "queued", updatedAt: new Date() })
+    .where(eq(schema.campaigns.id, campaignId));
+  return c.json({ job }, 202);
+});
+
+app.get("/api/campaigns/:id/qualified-leads", async (c) => {
+  const campaignId = c.req.param("id");
+  const [campaign] = await db.select({ counts: schema.campaigns.counts })
+    .from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)).limit(1);
+  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+  const [postFitJob] = await db.select({ id: schema.processingJobs.id })
+    .from(schema.processingJobs).where(and(
+      eq(schema.processingJobs.campaignId, campaignId),
+      eq(schema.processingJobs.status, "completed"),
+      sql`${schema.processingJobs.counts} ? 'qualified'`,
+    )).limit(1);
+  if (!postFitJob) {
+    return c.json({ error: "The final list is available after post-fit checks complete." }, 409);
+  }
+  const requestedLimit = Number.parseInt(c.req.query("limit") ?? "25", 10);
+  const requestedOffset = Number.parseInt(c.req.query("offset") ?? "0", 10);
+  const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 25;
+  const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
+  const qualifiedWhere = and(
+    eq(schema.leads.campaignId, campaignId),
+    eq(schema.leads.companyFit, "fit"),
+    eq(schema.leads.titleFit, "fit"),
+    eq(schema.leads.postFitChecked, true),
+    sql`${schema.leads.dropReason} is null`,
+  );
+  const [total] = await db.select({ count: sql<number>`count(*)::int` })
+    .from(schema.leads).where(qualifiedWhere);
+  const leads = await db.select({
+    id: schema.leads.id,
+    email: schema.leads.email,
+    firstName: schema.leads.firstName,
+    lastName: schema.leads.lastName,
+    fullName: schema.leads.fullName,
+    title: schema.leads.title,
+    company: schema.leads.company,
+    companyDomain: schema.leads.companyDomain,
+    companyFitReason: schema.leads.companyFitReason,
+    titleFitReason: schema.leads.titleFitReason,
+  }).from(schema.leads).where(qualifiedWhere)
+    .orderBy(schema.leads.sourceRow).limit(limit).offset(offset);
+  return c.json({ leads, total: Number(total.count), limit, offset });
+});
+
+app.get("/api/campaigns/:id/qualified-leads.csv", async (c) => {
+  const campaignId = c.req.param("id");
+  const [campaign] = await db.select({ counts: schema.campaigns.counts })
+    .from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)).limit(1);
+  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+  const [postFitJob] = await db.select({ id: schema.processingJobs.id })
+    .from(schema.processingJobs).where(and(
+      eq(schema.processingJobs.campaignId, campaignId),
+      eq(schema.processingJobs.status, "completed"),
+      sql`${schema.processingJobs.counts} ? 'qualified'`,
+    )).limit(1);
+  if (!postFitJob) {
+    return c.json({ error: "The final list is available after post-fit checks complete." }, 409);
+  }
+  const rows: Array<{ rawData: Record<string, unknown> }> = [];
+  let offset = 0;
+  const batchSize = 500;
+  while (true) {
+    const batch = await db.select({ rawData: schema.leads.rawData }).from(schema.leads).where(and(
+      eq(schema.leads.campaignId, campaignId),
+      eq(schema.leads.companyFit, "fit"),
+      eq(schema.leads.titleFit, "fit"),
+      eq(schema.leads.postFitChecked, true),
+      sql`${schema.leads.dropReason} is null`,
+    )).orderBy(schema.leads.sourceRow).limit(batchSize).offset(offset);
+    rows.push(...batch);
+    if (batch.length < batchSize) break;
+    offset += batch.length;
+  }
+  const headers = [...new Set(rows.flatMap(({ rawData }) => Object.keys(rawData)))];
+  const escapeCell = (value: unknown) => {
+    let text = value === null || value === undefined ? "" : typeof value === "object" ? JSON.stringify(value) : String(value);
+    if (/^[\s]*[=+@\-\t\r]/.test(text)) text = `'${text}`;
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  };
+  const csv = [headers.map(escapeCell).join(","), ...rows.map(({ rawData }) => headers.map((header) => escapeCell(rawData[header])).join(","))].join("\r\n");
+  return c.body(csv, 200, {
+    "Content-Type": "text/csv; charset=utf-8",
+    "Content-Disposition": `attachment; filename="pippo-campaign-${campaignId}-qualified.csv"`,
+    "Cache-Control": "no-store",
+  });
 });
 
 app.post("/api/campaigns/:id/pause", async (c) => {
