@@ -6,6 +6,12 @@ import * as schema from "./db/schema.js";
 import { generateQualificationPrompts } from "./prompts.js";
 import { classifyCompanyBatch, companyFacts } from "./company-fit.js";
 import { classifyTitleBatch } from "./title-fit.js";
+import {
+  cleanPostFitNameFields,
+  emailDomainMatchesCompany,
+  isPersonalEmailProvider,
+  normalizeDomain,
+} from "./post-fit.js";
 
 type Db = NodePgDatabase<typeof schema>;
 type Counts = {
@@ -124,6 +130,10 @@ export class ImportWorker {
     }
     if (job.stage === "title_fit") {
       await this.processTitleFit(job);
+      return;
+    }
+    if (job.stage === "post_fit_checks") {
+      await this.processPostFitChecks(job);
       return;
     }
     const [source] = await this.db.select().from(schema.campaignImports)
@@ -381,6 +391,12 @@ export class ImportWorker {
       .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
     if (!current || current.status === "paused") return;
     await this.db.transaction(async (tx) => {
+      const [fitTotals] = await tx.select({
+        fit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'fit')::int`,
+        noFit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'no_fit')::int`,
+      }).from(schema.leads).where(eq(schema.leads.campaignId, job.campaignId));
+      const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
+        .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
       await tx.update(schema.processingJobs).set({
         status: "completed",
         stage: "completed",
@@ -388,7 +404,11 @@ export class ImportWorker {
         completedAt: new Date(),
         updatedAt: new Date(),
       }).where(eq(schema.processingJobs.id, job.id));
-      await tx.update(schema.campaigns).set({ status: "completed", updatedAt: new Date() })
+      await tx.update(schema.campaigns).set({
+        status: "completed",
+        counts: { ...(currentCampaign?.counts ?? {}), companyFit: Number(fitTotals.fit), companyNoFit: Number(fitTotals.noFit) },
+        updatedAt: new Date(),
+      })
         .where(eq(schema.campaigns.id, job.campaignId));
     });
   }
@@ -488,6 +508,15 @@ export class ImportWorker {
       .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
     if (!current || current.status === "paused") return;
     await this.db.transaction(async (tx) => {
+      const [totals] = await tx.select({
+        fit: sql<number>`count(*) filter (where ${schema.leads.titleFit} = 'fit')::int`,
+        noFit: sql<number>`count(*) filter (where ${schema.leads.titleFit} = 'no_fit')::int`,
+      }).from(schema.leads).where(and(
+        eq(schema.leads.campaignId, job.campaignId),
+        eq(schema.leads.companyFit, "fit"),
+      ));
+      const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
+        .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
       await tx.update(schema.processingJobs).set({
         status: "completed",
         stage: "completed",
@@ -495,8 +524,145 @@ export class ImportWorker {
         completedAt: new Date(),
         updatedAt: new Date(),
       }).where(eq(schema.processingJobs.id, job.id));
-      await tx.update(schema.campaigns).set({ status: "completed", updatedAt: new Date() })
+      await tx.update(schema.campaigns).set({
+        status: "completed",
+        counts: { ...(currentCampaign?.counts ?? {}), titleFit: Number(totals.fit), titleNoFit: Number(totals.noFit) },
+        updatedAt: new Date(),
+      })
         .where(eq(schema.campaigns.id, job.campaignId));
+    });
+  }
+
+  private async processPostFitChecks(job: typeof schema.processingJobs.$inferSelect) {
+    await this.db.update(schema.processingJobs).set({
+      status: "running",
+      startedAt: job.startedAt ?? new Date(),
+      updatedAt: new Date(),
+      errorMessage: null,
+    }).where(eq(schema.processingJobs.id, job.id));
+    await this.db.update(schema.campaigns).set({ status: "processing", updatedAt: new Date() })
+      .where(eq(schema.campaigns.id, job.campaignId));
+
+    const batchSize = Math.min(Math.max(job.batchSize, 1), 500);
+    while (!this.stopped) {
+      const [current] = await this.db.select({ status: schema.processingJobs.status })
+        .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
+      if (!current || current.status === "paused") return;
+      const batch = await this.db.select({
+        id: schema.leads.id,
+        email: schema.leads.email,
+        companyDomain: schema.leads.companyDomain,
+        firstName: schema.leads.firstName,
+        lastName: schema.leads.lastName,
+        fullName: schema.leads.fullName,
+        company: schema.leads.company,
+        rawData: schema.leads.rawData,
+      }).from(schema.leads).where(and(
+        eq(schema.leads.campaignId, job.campaignId),
+        eq(schema.leads.companyFit, "fit"),
+        eq(schema.leads.titleFit, "fit"),
+        eq(schema.leads.postFitChecked, false),
+        sql`${schema.leads.dropReason} is null`,
+      )).orderBy(asc(schema.leads.sourceRow)).limit(batchSize);
+      if (!batch.length) break;
+
+      const checkedAt = new Date();
+      const decisions = batch.map((lead) => {
+        const companyDomain = normalizeDomain(lead.companyDomain);
+        const emailDomain = normalizeDomain(lead.email?.split("@").at(-1));
+        let dropReason: string | null = null;
+        if (emailDomain && isPersonalEmailProvider(emailDomain, companyDomain)) {
+          dropReason = "personal_email";
+        } else if (emailDomain && !emailDomainMatchesCompany(emailDomain, companyDomain)) {
+          dropReason = "domain_mismatch";
+        }
+        const cleaned = cleanPostFitNameFields(lead);
+        return { id: lead.id, dropReason, ...cleaned };
+      });
+
+      await this.db.transaction(async (tx) => {
+        for (const result of decisions) {
+          await tx.update(schema.leads).set({
+            firstName: result.firstName,
+            lastName: result.lastName,
+            fullName: result.fullName,
+            company: result.company,
+            rawData: result.rawData,
+            dropReason: result.dropReason,
+            postFitChecked: true,
+            processedAt: checkedAt,
+          }).where(and(
+            eq(schema.leads.id, result.id),
+            eq(schema.leads.postFitChecked, false),
+          ));
+        }
+        const [totals] = await tx.select({
+          checked: sql<number>`count(*) filter (where ${schema.leads.postFitChecked})::int`,
+          personalEmailDropped: sql<number>`count(*) filter (where ${schema.leads.dropReason} = 'personal_email')::int`,
+          domainMismatchDropped: sql<number>`count(*) filter (where ${schema.leads.dropReason} = 'domain_mismatch')::int`,
+          qualified: sql<number>`count(*) filter (where ${schema.leads.postFitChecked} and ${schema.leads.dropReason} is null)::int`,
+        }).from(schema.leads).where(and(
+          eq(schema.leads.campaignId, job.campaignId),
+          eq(schema.leads.companyFit, "fit"),
+          eq(schema.leads.titleFit, "fit"),
+        ));
+        const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
+          .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+        const counts = {
+          personalEmailDropped: Number(totals.personalEmailDropped),
+          domainMismatchDropped: Number(totals.domainMismatchDropped),
+          qualified: Number(totals.qualified),
+        };
+        await tx.update(schema.processingJobs).set({
+          status: "running",
+          stage: "post_fit_checks",
+          lastCompletedRow: Number(totals.checked),
+          counts,
+          updatedAt: new Date(),
+        }).where(eq(schema.processingJobs.id, job.id));
+        await tx.update(schema.campaigns).set({
+          status: "processing",
+          counts: { ...(currentCampaign?.counts ?? {}), ...counts },
+          updatedAt: new Date(),
+        }).where(eq(schema.campaigns.id, job.campaignId));
+      });
+      if (this.stopped) return;
+    }
+
+    const [current] = await this.db.select({ status: schema.processingJobs.status })
+      .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
+    if (!current || current.status === "paused") return;
+    await this.db.transaction(async (tx) => {
+      const [totals] = await tx.select({
+        checked: sql<number>`count(*) filter (where ${schema.leads.postFitChecked})::int`,
+        personalEmailDropped: sql<number>`count(*) filter (where ${schema.leads.dropReason} = 'personal_email')::int`,
+        domainMismatchDropped: sql<number>`count(*) filter (where ${schema.leads.dropReason} = 'domain_mismatch')::int`,
+        qualified: sql<number>`count(*) filter (where ${schema.leads.postFitChecked} and ${schema.leads.dropReason} is null)::int`,
+      }).from(schema.leads).where(and(
+        eq(schema.leads.campaignId, job.campaignId),
+        eq(schema.leads.companyFit, "fit"),
+        eq(schema.leads.titleFit, "fit"),
+      ));
+      const counts = {
+        personalEmailDropped: Number(totals.personalEmailDropped),
+        domainMismatchDropped: Number(totals.domainMismatchDropped),
+        qualified: Number(totals.qualified),
+      };
+      const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
+        .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+      await tx.update(schema.processingJobs).set({
+        status: "completed",
+        stage: "completed",
+        lastCompletedRow: Number(totals.checked),
+        counts,
+        completedAt: new Date(),
+        updatedAt: new Date(),
+      }).where(eq(schema.processingJobs.id, job.id));
+      await tx.update(schema.campaigns).set({
+        status: "completed",
+        counts: { ...(currentCampaign?.counts ?? {}), ...counts },
+        updatedAt: new Date(),
+      }).where(eq(schema.campaigns.id, job.campaignId));
     });
   }
 }
