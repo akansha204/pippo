@@ -3,6 +3,7 @@ import { Parser } from "csv-parse";
 import { and, asc, eq, isNotNull } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./db/schema.js";
+import { generateQualificationPrompts } from "./prompts.js";
 
 type Db = NodePgDatabase<typeof schema>;
 type Counts = {
@@ -249,7 +250,21 @@ export class ImportWorker {
       const [current] = await this.db.select({ status: schema.processingJobs.status })
         .from(schema.processingJobs).where(eq(schema.processingJobs.id, jobId)).limit(1);
       if (current?.status === "paused") return;
+      const [campaign] = await this.db.select({
+        icpText: schema.campaigns.icpText,
+        companyFitPrompt: schema.campaigns.companyFitPrompt,
+        titleFitPrompt: schema.campaigns.titleFitPrompt,
+      }).from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+      if (!campaign?.icpText) throw new Error("Campaign ICP text is missing");
+      await this.db.update(schema.processingJobs).set({ stage: "prompt_generation", updatedAt: new Date() })
+        .where(eq(schema.processingJobs.id, jobId));
+      const generatedPrompts = generateQualificationPrompts(campaign.icpText);
       await this.db.transaction(async (tx) => {
+        await tx.update(schema.campaigns).set({
+          companyFitPrompt: campaign.companyFitPrompt ?? generatedPrompts.companyFitPrompt,
+          titleFitPrompt: campaign.titleFitPrompt ?? generatedPrompts.titleFitPrompt,
+          updatedAt: new Date(),
+        }).where(eq(schema.campaigns.id, job.campaignId));
         await tx.update(schema.processingJobs).set({
           status: "completed", stage: "completed", completedAt: new Date(), updatedAt: new Date(),
         }).where(eq(schema.processingJobs.id, jobId));
