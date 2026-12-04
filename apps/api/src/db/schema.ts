@@ -4,6 +4,8 @@ import {
   jsonb,
   pgEnum,
   pgTable,
+  uniqueIndex,
+  customType,
   text,
   timestamp,
   uuid,
@@ -120,11 +122,27 @@ export const leads = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
-    index("leads_campaign_row_idx").on(table.campaignId, table.sourceRow),
+    uniqueIndex("leads_campaign_row_idx").on(table.campaignId, table.sourceRow),
     index("leads_campaign_email_idx").on(table.campaignId, table.email),
     index("leads_campaign_fit_idx").on(table.campaignId, table.companyFit, table.titleFit),
   ],
 );
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return "bytea";
+  },
+});
+
+// Keep source CSV data durable so imports can resume after an API restart.
+export const campaignImports = pgTable("campaign_imports", {
+  campaignId: uuid("campaign_id")
+    .references(() => campaigns.id, { onDelete: "cascade" })
+    .primaryKey(),
+  csvFileName: text("csv_file_name").notNull(),
+  csvData: bytea("csv_data").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
 
 export const importErrors = pgTable(
   "import_errors",

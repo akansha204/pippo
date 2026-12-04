@@ -1,8 +1,13 @@
 import { serve } from "@hono/node-server";
 import { config } from "dotenv";
-import { sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { bodyLimit } from "hono/body-limit";
+import { PDFParse } from "pdf-parse";
 import { createDatabase } from "./db/index.js";
+import * as schema from "./db/schema.js";
+import { ImportWorker } from "./worker.js";
 
 config({ path: "../../.env" });
 
@@ -14,6 +19,13 @@ if (!databaseUrl) {
 
 const { db, pool } = createDatabase(databaseUrl);
 const app = new Hono();
+const worker = new ImportWorker(db);
+
+app.use("/api/*", cors({
+  origin: process.env.WEB_ORIGIN ?? "http://localhost:3000",
+  allowMethods: ["GET", "POST", "OPTIONS"],
+}));
+app.use("/api/campaigns", bodyLimit({ maxSize: 32 * 1024 * 1024 }));
 
 app.get("/health", (c) => c.json({ status: "ok", service: "pippo-api" }));
 app.get("/health/database", async (c) => {
@@ -28,13 +40,116 @@ app.get("/health/database", async (c) => {
   }
 });
 
+app.get("/api/campaigns", async (c) => {
+  const rows = await db.select().from(schema.campaigns).orderBy(desc(schema.campaigns.createdAt));
+  const jobs = rows.length
+    ? await db.select().from(schema.processingJobs).where(sql`${schema.processingJobs.campaignId} in (${sql.join(rows.map((row) => sql`${row.id}`), sql`, `)})`).orderBy(desc(schema.processingJobs.createdAt))
+    : [];
+  const latestJobs = new Map<string, (typeof jobs)[number]>();
+  for (const job of jobs) if (!latestJobs.has(job.campaignId)) latestJobs.set(job.campaignId, job);
+  return c.json({ campaigns: rows.map((campaign) => ({ ...campaign, job: latestJobs.get(campaign.id) ?? null })) });
+});
+
+app.post("/api/campaigns", async (c) => {
+  const form = await c.req.formData();
+  const name = String(form.get("name") ?? "").trim();
+  const csv = form.get("csv");
+  const icp = form.get("icp");
+  if (!name || name.length > 120) return c.json({ error: "Campaign name is required (maximum 120 characters)." }, 400);
+  if (!(csv instanceof File) || !(icp instanceof File)) return c.json({ error: "Upload both a CSV lead list and an ICP PDF." }, 400);
+  if (!csv.name.toLowerCase().endsWith(".csv") || !icp.name.toLowerCase().endsWith(".pdf")) {
+    return c.json({ error: "Lead list must be a .csv file and ICP must be a .pdf file." }, 400);
+  }
+  if (csv.size < 1 || csv.size > 25 * 1024 * 1024 || icp.size < 1 || icp.size > 5 * 1024 * 1024) {
+    return c.json({ error: "CSV must be under 25 MB and ICP PDF under 5 MB." }, 413);
+  }
+  const csvData = Buffer.from(await csv.arrayBuffer());
+  const pdfData = new Uint8Array(await icp.arrayBuffer());
+  let icpText: string;
+  const pdf = new PDFParse({ data: pdfData });
+  try {
+    const extracted = await pdf.getText();
+    icpText = extracted.text.trim();
+  } catch {
+    return c.json({ error: "Could not read the ICP PDF. Please upload a valid, text-based PDF." }, 400);
+  } finally {
+    await pdf.destroy();
+  }
+  if (!icpText) return c.json({ error: "The ICP PDF does not contain readable text." }, 400);
+  if (csvData.toString("utf8", 0, Math.min(csvData.length, 4096)).split(/[\r\n]+/).filter(Boolean).length < 2) {
+    return c.json({ error: "The CSV needs a header row and at least one lead row." }, 400);
+  }
+
+  const created = await db.transaction(async (tx) => {
+    const [campaign] = await tx.insert(schema.campaigns).values({
+      name,
+      status: "queued",
+      icpFileName: icp.name,
+      icpText,
+      counts: {},
+    }).returning();
+    await tx.insert(schema.campaignImports).values({
+      campaignId: campaign.id,
+      csvFileName: csv.name,
+      csvData,
+    });
+    const [job] = await tx.insert(schema.processingJobs).values({
+      campaignId: campaign.id,
+      status: "queued",
+      stage: "import",
+      batchSize: 100,
+      totalRows: Math.max(0, csvData.toString("utf8").split(/\r\n|\n|\r/).length - 1),
+      counts: {},
+    }).returning();
+    return { campaign, job };
+  });
+  return c.json(created, 202);
+});
+
+app.get("/api/campaigns/:id", async (c) => {
+  const [campaign] = await db.select().from(schema.campaigns)
+    .where(eq(schema.campaigns.id, c.req.param("id"))).limit(1);
+  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+  const [job] = await db.select().from(schema.processingJobs)
+    .where(eq(schema.processingJobs.campaignId, campaign.id))
+    .orderBy(desc(schema.processingJobs.createdAt)).limit(1);
+  const errors = await db.select().from(schema.importErrors)
+    .where(eq(schema.importErrors.campaignId, campaign.id))
+    .orderBy(desc(schema.importErrors.createdAt)).limit(100);
+  return c.json({ campaign, job: job ?? null, importErrors: errors });
+});
+
+app.post("/api/campaigns/:id/pause", async (c) => {
+  const [job] = await db.update(schema.processingJobs)
+    .set({ status: "paused", updatedAt: new Date() })
+    .where(and(eq(schema.processingJobs.campaignId, c.req.param("id")), eq(schema.processingJobs.status, "running")))
+    .returning();
+  if (!job) return c.json({ error: "No running import job found." }, 409);
+  await db.update(schema.campaigns).set({ status: "paused", updatedAt: new Date() })
+    .where(eq(schema.campaigns.id, job.campaignId));
+  return c.json({ job });
+});
+
+app.post("/api/campaigns/:id/resume", async (c) => {
+  const [job] = await db.update(schema.processingJobs)
+    .set({ status: "queued", updatedAt: new Date(), errorMessage: null })
+    .where(and(eq(schema.processingJobs.campaignId, c.req.param("id")), eq(schema.processingJobs.status, "paused")))
+    .returning();
+  if (!job) return c.json({ error: "No paused import job found." }, 409);
+  await db.update(schema.campaigns).set({ status: "queued", updatedAt: new Date() })
+    .where(eq(schema.campaigns.id, job.campaignId));
+  return c.json({ job }, 202);
+});
+
 const port = Number(process.env.API_PORT ?? 4000);
+worker.start();
 serve({ fetch: app.fetch, port }, (info) => {
   console.log(`Pippo API listening on http://localhost:${info.port}`);
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
+    worker.stop();
     void pool.end().finally(() => process.exit(0));
   });
 }

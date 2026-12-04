@@ -1,31 +1,219 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 
+type Job = {
+  id: string;
+  status: "queued" | "running" | "paused" | "completed" | "failed";
+  stage: string;
+  totalRows: number;
+  lastCompletedRow: number;
+  counts: Record<string, number> | null;
+  errorMessage: string | null;
+};
+type Campaign = {
+  id: string;
+  name: string;
+  status: string;
+  totalLeads: number;
+  icpFileName: string | null;
+  createdAt: string;
+  counts: Record<string, number> | null;
+  job?: Job | null;
+};
+type CampaignDetails = { campaign: Campaign; job: Job | null; importErrors: Array<{ id: string; rowNumber: number | null; message: string }> };
+
+const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
+const statusStyle: Record<string, string> = {
+  queued: "bg-amber-50 text-amber-700 ring-amber-200",
+  processing: "bg-blue-50 text-blue-700 ring-blue-200",
+  running: "bg-blue-50 text-blue-700 ring-blue-200",
+  completed: "bg-emerald-50 text-emerald-700 ring-emerald-200",
+  paused: "bg-slate-100 text-slate-600 ring-slate-200",
+  failed: "bg-rose-50 text-rose-700 ring-rose-200",
+};
+
+function prettyStatus(value: string) {
+  return value.replaceAll("_", " ").replace(/^./, (character) => character.toUpperCase());
+}
+
+function progress(job: Job | null | undefined) {
+  if (!job) return 0;
+  if (job.status === "completed") return 100;
+  if (job.totalRows <= 0) return 0;
+  return Math.min(99, Math.round((job.lastCompletedRow / job.totalRows) * 100));
+}
+
 export default function Home() {
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [showCreate, setShowCreate] = useState(false);
+  const [selected, setSelected] = useState<CampaignDetails | null>(null);
+  const [name, setName] = useState("");
+  const [csv, setCsv] = useState<File | null>(null);
+  const [icp, setIcp] = useState<File | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState("");
+  const [actionError, setActionError] = useState("");
+
+  const loadCampaigns = useCallback(async () => {
+    try {
+      const response = await fetch(`${apiUrl}/api/campaigns`, { cache: "no-store" });
+      if (!response.ok) throw new Error("Could not load campaigns.");
+      const data = await response.json() as { campaigns: Campaign[] };
+      setCampaigns(data.campaigns);
+    } catch {
+      setActionError("Pippo API is not reachable. Start it with pnpm dev:api.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCampaigns();
+    const interval = window.setInterval(() => void loadCampaigns(), 2500);
+    return () => window.clearInterval(interval);
+  }, [loadCampaigns]);
+
+  useEffect(() => {
+    const campaignId = selected?.campaign.id;
+    if (!campaignId) return;
+    const refresh = async () => {
+      try {
+        const response = await fetch(`${apiUrl}/api/campaigns/${campaignId}`, { cache: "no-store" });
+        if (response.ok) setSelected(await response.json() as CampaignDetails);
+      } catch {
+        // The dashboard list continues refreshing independently.
+      }
+    };
+    const interval = window.setInterval(() => void refresh(), 2500);
+    return () => window.clearInterval(interval);
+  }, [selected?.campaign.id]);
+
+  const totals = useMemo(() => campaigns.reduce((sum, campaign) => sum + (campaign.totalLeads ?? 0), 0), [campaigns]);
+
+  async function createCampaign(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setFormError("");
+    if (!csv || !icp) {
+      setFormError("Choose both your lead CSV and ICP PDF.");
+      return;
+    }
+    setSubmitting(true);
+    const form = new FormData();
+    form.set("name", name);
+    form.set("csv", csv);
+    form.set("icp", icp);
+    try {
+      const response = await fetch(`${apiUrl}/api/campaigns`, { method: "POST", body: form });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "Campaign could not be created.");
+      setShowCreate(false);
+      setName("");
+      setCsv(null);
+      setIcp(null);
+      await loadCampaigns();
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : "Campaign could not be created.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function openCampaign(id: string) {
+    setActionError("");
+    try {
+      const response = await fetch(`${apiUrl}/api/campaigns/${id}`, { cache: "no-store" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "Could not open campaign.");
+      setSelected(data as CampaignDetails);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not open campaign.");
+    }
+  }
+
+  async function jobAction(campaignId: string, action: "pause" | "resume") {
+    setActionError("");
+    try {
+      const response = await fetch(`${apiUrl}/api/campaigns/${campaignId}/${action}`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? `Could not ${action} import.`);
+      await Promise.all([loadCampaigns(), openCampaign(campaignId)]);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : `Could not ${action} import.`);
+    }
+  }
+
   return (
-    <main className="min-h-screen px-6 py-12 sm:px-10">
-      <div className="mx-auto max-w-5xl">
-        <header className="mb-12 flex items-center justify-between">
-          <Link href="/" className="text-2xl font-bold tracking-tight">pippo<span className="text-indigo-600">.</span></Link>
-          <span className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-500">Lead qualification workspace</span>
+    <main className="min-h-screen bg-[#f7f8fa] text-slate-900">
+      <aside className="fixed inset-y-0 left-0 hidden w-[248px] flex-col border-r border-slate-200 bg-white px-5 py-6 lg:flex">
+        <Link href="/" className="flex items-center gap-2 text-[22px] font-bold tracking-tight">pippo<span className="-ml-2 text-indigo-600">.</span></Link>
+        <div className="mt-11 text-[10px] font-bold uppercase tracking-[0.17em] text-slate-400">Workspace</div>
+        <div className="mt-3 flex items-center gap-3 rounded-lg bg-indigo-50 px-3 py-2.5 text-sm font-semibold text-indigo-700"><span className="grid size-7 place-items-center rounded-md bg-indigo-100">▦</span>Campaigns</div>
+        <div className="mt-auto rounded-xl bg-slate-50 p-4">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500"><span>PHASE 2</span><span>01 / 04</span></div>
+          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-200"><div className="h-full w-1/4 rounded-full bg-indigo-600" /></div>
+          <p className="mt-3 text-xs leading-5 text-slate-500">Import and preprocessing</p>
+        </div>
+      </aside>
+
+      <div className="lg:pl-[248px]">
+        <header className="sticky top-0 z-10 flex h-[68px] items-center justify-between border-b border-slate-200 bg-white/90 px-6 backdrop-blur sm:px-9">
+          <div className="text-sm text-slate-500">Workspace <span className="px-2 text-slate-300">/</span><span className="font-semibold text-slate-800">Campaigns</span></div>
+          <div className="flex items-center gap-3"><span className="hidden text-xs text-slate-500 sm:inline">Lead qualification workspace</span><span className="grid size-8 place-items-center rounded-full bg-indigo-100 text-xs font-bold text-indigo-700">A</span></div>
         </header>
-        <section className="rounded-3xl border border-slate-200 bg-white p-8 shadow-sm sm:p-12">
-          <p className="mb-3 text-sm font-semibold uppercase tracking-[0.18em] text-indigo-600">Start a campaign</p>
-          <h1 className="max-w-2xl text-4xl font-semibold tracking-tight text-slate-900 sm:text-5xl">Turn a raw lead list into your next customer list.</h1>
-          <p className="mt-5 max-w-xl text-base leading-7 text-slate-600">A workspace for organizing lead qualification campaigns. The app foundation is ready for CSV and ICP workflows.</p>
-          <div className="mt-9 flex flex-wrap gap-3">
-            <button className="rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700">Pippo is ready to configure</button>
+
+        <section className="mx-auto max-w-6xl px-6 py-9 sm:px-9 sm:py-11">
+          <div className="flex flex-wrap items-end justify-between gap-5">
+            <div><p className="text-xs font-bold uppercase tracking-[0.16em] text-indigo-600">Lead operations</p><h1 className="mt-2 text-3xl font-semibold tracking-tight sm:text-[34px]">Campaigns</h1><p className="mt-2 text-sm text-slate-500">Import lead lists and prepare them for qualification.</p></div>
+            <button onClick={() => { setFormError(""); setShowCreate(true); }} className="rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700"><span className="mr-2">＋</span>New campaign</button>
           </div>
-        </section>
-        <section className="mt-6 grid gap-4 sm:grid-cols-3">
-          {[['01', 'Frontend', 'Next.js application'], ['02', 'API', 'Hono on Node.js'], ['03', 'Database', 'Neon PostgreSQL']].map(([step, title, detail]) => (
-            <article key={step} className="rounded-2xl border border-slate-200 bg-white p-5">
-              <p className="text-xs font-semibold text-indigo-600">STEP {step}</p>
-              <h2 className="mt-3 font-semibold text-slate-900">{title}</h2>
-              <p className="mt-1 text-sm text-slate-500">{detail}</p>
-            </article>
-          ))}
+
+          {actionError && <div className="mt-6 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{actionError}<button className="ml-3 font-semibold underline" onClick={() => setActionError("")}>Dismiss</button></div>}
+
+          <div className="mt-8 grid gap-4 sm:grid-cols-3">
+            <Metric label="Campaigns" value={campaigns.length.toLocaleString()} caption="All lead list projects" />
+            <Metric label="Leads imported" value={totals.toLocaleString()} caption="Across all campaigns" />
+            <Metric label="In progress" value={campaigns.filter((campaign) => ["queued", "processing", "paused"].includes(campaign.status)).length.toLocaleString()} caption="Import and preprocessing jobs" />
+          </div>
+
+          <section className="mt-8 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4 sm:px-6"><div><h2 className="font-semibold">Your campaigns</h2><p className="mt-1 text-xs text-slate-500">Track uploads, preprocessing and import quality.</p></div><span className="rounded-md border border-slate-200 px-2.5 py-1 text-xs text-slate-500">{campaigns.length} total</span></div>
+            {loading ? <div className="p-10 text-center text-sm text-slate-500">Loading campaigns…</div> : campaigns.length === 0 ? <div className="px-6 py-16 text-center"><div className="mx-auto grid size-12 place-items-center rounded-xl bg-indigo-50 text-xl text-indigo-600">▦</div><h3 className="mt-4 font-semibold">No campaigns yet</h3><p className="mx-auto mt-2 max-w-sm text-sm leading-6 text-slate-500">Create a campaign with a lead CSV and your ideal customer profile PDF to begin.</p><button onClick={() => setShowCreate(true)} className="mt-5 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Create your first campaign</button></div> : (
+              <div className="overflow-x-auto"><table className="w-full min-w-[740px] text-left text-sm"><thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-400"><tr><th className="px-6 py-3 font-semibold">Campaign</th><th className="px-4 py-3 font-semibold">Status</th><th className="px-4 py-3 font-semibold">Progress</th><th className="px-4 py-3 font-semibold">Leads</th><th className="px-4 py-3 font-semibold">Created</th><th className="px-6 py-3" /></tr></thead><tbody className="divide-y divide-slate-100">{campaigns.map((campaign) => <tr key={campaign.id} className="hover:bg-slate-50/70"><td className="px-6 py-4"><button onClick={() => void openCampaign(campaign.id)} className="text-left font-semibold text-slate-800 hover:text-indigo-700">{campaign.name}</button><div className="mt-1 text-xs text-slate-400">ICP · {campaign.icpFileName ?? "PDF"}</div></td><td className="px-4 py-4"><Status value={campaign.status} /></td><td className="w-48 px-4 py-4"><div className="flex items-center gap-2"><div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${progress(campaign.job)}%` }} /></div><span className="w-8 text-right text-xs text-slate-500">{progress(campaign.job)}%</span></div></td><td className="px-4 py-4 font-medium text-slate-700">{campaign.totalLeads.toLocaleString()}</td><td className="px-4 py-4 text-xs text-slate-500">{new Date(campaign.createdAt).toLocaleDateString()}</td><td className="px-6 py-4 text-right"><button onClick={() => void openCampaign(campaign.id)} className="text-slate-400 hover:text-indigo-600" aria-label={`Open ${campaign.name}`}>→</button></td></tr>)}</tbody></table></div>
+            )}
+          </section>
+          <p className="mt-5 text-center text-xs text-slate-400">Email preprocessing removes blank, malformed and duplicate addresses. Qualification scoring is coming in a later phase.</p>
         </section>
       </div>
+
+      {showCreate && <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/40 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowCreate(false); }}><div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-2xl sm:p-8"><div className="flex items-start justify-between"><div><p className="text-xs font-bold uppercase tracking-widest text-indigo-600">New campaign</p><h2 className="mt-2 text-2xl font-semibold">Upload your lead list</h2><p className="mt-2 text-sm text-slate-500">Pippo will import and clean your contacts in the background.</p></div><button onClick={() => setShowCreate(false)} className="rounded-md px-2 py-1 text-xl text-slate-400 hover:bg-slate-100" aria-label="Close">×</button></div>
+        <form onSubmit={createCampaign} className="mt-6 space-y-5"><label className="block"><span className="text-sm font-medium text-slate-700">Campaign name</span><input required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Fintech founders — North America" className="mt-2 w-full rounded-lg border border-slate-200 px-3.5 py-3 text-sm outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" /></label>
+          <FileField title="Lead list CSV" description="Contact records with a header row · up to 25 MB" accept=".csv,text/csv" file={csv} onChange={setCsv} />
+          <FileField title="Ideal customer profile PDF" description="Describe the companies and roles you want · up to 5 MB" accept=".pdf,application/pdf" file={icp} onChange={setIcp} />
+          {formError && <p className="rounded-lg bg-rose-50 px-3.5 py-3 text-sm text-rose-700">{formError}</p>}
+          <div className="flex justify-end gap-3 border-t border-slate-100 pt-5"><button type="button" onClick={() => setShowCreate(false)} className="rounded-lg border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50">Cancel</button><button disabled={submitting} className="rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-wait disabled:opacity-60">{submitting ? "Uploading…" : "Create and process"}</button></div>
+        </form></div></div>}
+
+      {selected && <div className="fixed inset-0 z-30 flex justify-end bg-slate-950/35" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelected(null); }}><aside className="h-full w-full max-w-xl overflow-y-auto bg-white p-6 shadow-2xl sm:p-8"><div className="flex items-start justify-between"><div><p className="text-xs font-bold uppercase tracking-widest text-indigo-600">Campaign details</p><h2 className="mt-2 text-2xl font-semibold">{selected.campaign.name}</h2></div><button onClick={() => setSelected(null)} className="rounded-md px-2 py-1 text-xl text-slate-400 hover:bg-slate-100" aria-label="Close">×</button></div>
+        <div className="mt-6 flex items-center justify-between"><Status value={selected.job?.status ?? selected.campaign.status} />{selected.job?.status === "running" ? <button onClick={() => void jobAction(selected.campaign.id, "pause")} className="rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold hover:bg-slate-50">Pause import</button> : selected.job?.status === "paused" ? <button onClick={() => void jobAction(selected.campaign.id, "resume")} className="rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700">Resume import</button> : null}</div>
+        <div className="mt-5 rounded-xl border border-slate-200 p-4"><div className="flex justify-between text-sm"><span className="font-medium">Import and preprocessing</span><span className="text-slate-500">{progress(selected.job)}%</span></div><div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${progress(selected.job)}%` }} /></div><p className="mt-2 text-xs text-slate-500">{selected.job?.lastCompletedRow.toLocaleString() ?? 0} of {selected.job?.totalRows.toLocaleString() ?? 0} CSV rows processed</p>{selected.job?.errorMessage && <p className="mt-3 text-sm text-rose-700">{selected.job.errorMessage}</p>}</div>
+        <h3 className="mt-7 font-semibold">Preprocessing summary</h3><div className="mt-3 grid grid-cols-2 gap-3">{[["Imported rows", selected.job?.counts?.imported ?? 0], ["Ready for qualification", selected.job?.counts?.remainingAfterPreprocessing ?? 0], ["Blank email", selected.job?.counts?.blankEmailDropped ?? 0], ["Malformed email", selected.job?.counts?.malformedEmailDropped ?? 0], ["Duplicate email", selected.job?.counts?.duplicateEmailDropped ?? 0], ["CSV row errors", selected.job?.counts?.importErrors ?? 0]].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-xl font-semibold">{Number(value).toLocaleString()}</p></div>)}</div>
+        <h3 className="mt-7 font-semibold">Import row errors</h3>{selected.importErrors.length === 0 ? <p className="mt-2 text-sm text-slate-500">No malformed CSV rows recorded.</p> : <ul className="mt-3 space-y-2">{selected.importErrors.map((error) => <li key={error.id} className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"><span className="font-semibold">Row {error.rowNumber ?? "?"}:</span> {error.message}</li>)}</ul>}
+      </aside></div>}
     </main>
   );
+}
+
+function Metric({ label, value, caption }: { label: string; value: string; caption: string }) {
+  return <article className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"><p className="text-sm font-medium text-slate-500">{label}</p><p className="mt-3 text-3xl font-semibold tracking-tight">{value}</p><p className="mt-1 text-xs text-slate-400">{caption}</p></article>;
+}
+
+function Status({ value }: { value: string }) {
+  return <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold capitalize ring-1 ring-inset ${statusStyle[value] ?? "bg-slate-100 text-slate-600 ring-slate-200"}`}><span className={`size-1.5 rounded-full ${value === "completed" ? "bg-emerald-500" : value === "failed" ? "bg-rose-500" : value === "running" || value === "processing" ? "animate-pulse bg-blue-500" : "bg-amber-500"}`} />{prettyStatus(value)}</span>;
+}
+
+function FileField({ title, description, accept, file, onChange }: { title: string; description: string; accept: string; file: File | null; onChange: (file: File | null) => void }) {
+  return <label className="block cursor-pointer rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-4 transition hover:border-indigo-300 hover:bg-indigo-50/40"><span className="flex items-center gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-lg bg-white text-lg text-indigo-600 shadow-sm">↑</span><span className="min-w-0"><span className="block text-sm font-semibold text-slate-800">{title}</span><span className="mt-1 block text-xs text-slate-500">{file?.name ?? description}</span></span><span className="ml-auto text-xs font-semibold text-indigo-600">Browse</span></span><input className="sr-only" type="file" accept={accept} onChange={(event) => onChange(event.target.files?.[0] ?? null)} /></label>;
 }

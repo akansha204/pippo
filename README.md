@@ -1,37 +1,20 @@
 # Pippo
 
-Pippo is a monorepo starter for a lead qualification application. It contains a Next.js frontend, a separate Hono API running on Node.js, and a Neon/Postgres database foundation. Qualification behavior is intentionally not implemented yet.
+Pippo is a lead qualification workspace built as a monorepo with a Next.js frontend, a separate Hono API on Node.js, and Neon PostgreSQL.
 
 ## Workspace
 
 ```text
 apps/
-  api/       Hono API, Node server, Drizzle schema and migrations
-  web/       Next.js App Router frontend
+  api/       Hono API, background CSV importer, Drizzle schema and migrations
+  web/       Next.js App Router dashboard
 packages/
-  typescript-config/  reserved for reusable TypeScript presets
+  typescript-config/  shared TypeScript presets
 ```
 
-The root pnpm workspace provides scripts for starting both apps, running them individually, building, typechecking, linting, and managing database migrations.
-
-## Stack
-
-- **Frontend:** Next.js App Router, React, TypeScript, Tailwind CSS
-- **API:** Hono on Node.js
-- **Database:** Neon PostgreSQL with Drizzle ORM and `node-postgres` (`pg`) in the long-running Node API
-- **Package manager:** pnpm workspaces
-
-## Batch processing direction
-
-Large CSV work should be submitted to the API as a job and processed in bounded batches outside the request/response lifecycle. The API should return a job identifier promptly; a worker can then persist progress and resume from the last committed batch. This starter only establishes the separate API process and database schema foundation. It does not implement job submission, workers, or qualification logic.
-
-## Requirements
-
-- Node.js 20+
-- pnpm 9+
-- Neon PostgreSQL database
-
 ## Local setup
+
+Requirements: Node.js 20+, pnpm 9+, and a Neon PostgreSQL project.
 
 ```bash
 pnpm install
@@ -39,25 +22,24 @@ cp .env.example .env
 neon login
 neon link --org-id <org-id> --project-id <project-id> --branch production
 neon env pull
-pnpm db:generate
 pnpm db:migrate
 pnpm dev
 ```
 
-Neon writes the pooled `DATABASE_URL` for API traffic and the direct
-`DATABASE_URL_UNPOOLED` for Drizzle migrations. The CLI reads the project and
-branch link from `.neon`; `.env` and `.neon` are local-only files and are not
-committed.
+The frontend runs at <http://localhost:3000>; the API runs at <http://localhost:4000>. `DATABASE_URL` is the pooled URL for API traffic; `DATABASE_URL_UNPOOLED` is used for migrations. `.env` and `.neon` are local-only and must not be committed.
 
-The frontend runs at <http://localhost:3000>. API liveness is available at
-<http://localhost:4000/health>, and the database readiness check is at
-<http://localhost:4000/health/database>.
+## Phase 2: campaign import and preprocessing
 
-You can run either service separately with `pnpm dev:web` or `pnpm dev:api`. Database commands are available as `pnpm db:generate`, `pnpm db:migrate`, and `pnpm db:studio`.
+Create a campaign in the dashboard with a lead CSV and a text-based ICP PDF. The API extracts ICP text, stores the CSV source durably in Postgres, creates a job, and responds with `202 Accepted`. A background importer parses rows in batches of 100, stores the source row, maps common contact fields, and marks blank, malformed, and duplicate email addresses as dropped. Valid unique-email leads are counted as ready for qualification. CSV parser errors are logged per row and later rows continue when the parser can safely recover.
 
-## Environment
+The worker saves each lead batch, row errors, counts, and its row checkpoint in one database transaction. A process restart requeues interrupted jobs and resumes after the last committed checkpoint. Pause and resume controls operate at batch boundaries. CSV uploads are limited to 25 MB; ICP PDFs are limited to 5 MB. The CSV is stored in Postgres to keep it available for recovery. Qualification prompts and company/title scoring are later phases.
 
-Copy `.env.example` to `.env`, then use `neon env pull` or provide both database
-URLs manually. The API reads pooled `DATABASE_URL`; Drizzle migrations prefer
-direct `DATABASE_URL_UNPOOLED`. The frontend reads `NEXT_PUBLIC_API_URL`. Do not
-commit `.env` or production secrets.
+### API endpoints
+
+- `GET /health` and `GET /health/database` — API liveness and database readiness.
+- `GET /api/campaigns` — campaign list with the most recent job.
+- `POST /api/campaigns` — multipart fields `name`, `csv`, and `icp`; responds `202` with campaign and job.
+- `GET /api/campaigns/:id` — campaign, job progress, preprocessing counts, and up to 100 import errors.
+- `POST /api/campaigns/:id/pause` and `/resume` — pause or resume the import.
+
+Use the scripts `pnpm dev:web`, `pnpm dev:api`, `pnpm build`, `pnpm typecheck`, `pnpm lint`, `pnpm db:generate`, and `pnpm db:migrate` as needed.
