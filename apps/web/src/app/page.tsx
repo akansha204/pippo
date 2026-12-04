@@ -65,6 +65,8 @@ export default function Home() {
   const [fitToken, setFitToken] = useState("");
   const [fitBusy, setFitBusy] = useState(false);
   const [fitNotice, setFitNotice] = useState("");
+  const [titleFitBusy, setTitleFitBusy] = useState(false);
+  const [titleFitNotice, setTitleFitNotice] = useState("");
 
   const loadCampaigns = useCallback(async () => {
     try {
@@ -231,10 +233,41 @@ export default function Home() {
     }
   }
 
+  async function startTitleFit() {
+    if (!selected) return;
+    if (!fitToken.trim()) {
+      setTitleFitNotice("Enter the qualification action token shown above.");
+      return;
+    }
+    if (!window.confirm("Pippo will send job titles and the title-fit prompt to your configured LLM provider in batches of up to 20. Contact names and email addresses are not sent. This may incur provider charges. Start title fit?")) return;
+    setTitleFitBusy(true);
+    setTitleFitNotice("");
+    try {
+      const response = await fetch(`${apiUrl}/api/campaigns/${selected.campaign.id}/title-fit`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${fitToken}` },
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "Could not start title fit.");
+      setTitleFitNotice("Title-fit job queued. Decisions are saved in batches.");
+      await Promise.all([loadCampaigns(), openCampaign(selected.campaign.id)]);
+    } catch (error) {
+      setTitleFitNotice(error instanceof Error ? error.message : "Could not start title fit.");
+    } finally {
+      setTitleFitBusy(false);
+    }
+  }
+
   const readyLeads = selected?.campaign.counts?.remainingAfterPreprocessing ?? 0;
   const companyFitCount = selected?.campaign.counts?.companyFit ?? 0;
   const companyNoFitCount = selected?.campaign.counts?.companyNoFit ?? 0;
   const companyFitPending = Math.max(0, readyLeads - companyFitCount - companyNoFitCount);
+  const titleFitCount = selected?.campaign.counts?.titleFit ?? 0;
+  const titleNoFitCount = selected?.campaign.counts?.titleNoFit ?? 0;
+  const titleFitPending = Math.max(0, companyFitCount - titleFitCount - titleNoFitCount);
+  const hasCompanyFitResults = Boolean(selected?.campaign.counts
+    && Object.hasOwn(selected.campaign.counts, "companyFit")
+    && Object.hasOwn(selected.campaign.counts, "companyNoFit"));
   const promptDraftIsDirty = Boolean(selected && promptDrafts.campaignId === selected.campaign.id && (
     promptDrafts.companyFitPrompt !== (selected.campaign.companyFitPrompt ?? "")
     || promptDrafts.titleFitPrompt !== (selected.campaign.titleFitPrompt ?? "")
@@ -248,9 +281,9 @@ export default function Home() {
         <div className="mt-11 text-[10px] font-bold uppercase tracking-[0.17em] text-slate-400">Workspace</div>
         <div className="mt-3 flex items-center gap-3 rounded-lg bg-indigo-50 px-3 py-2.5 text-sm font-semibold text-indigo-700"><span className="grid size-7 place-items-center rounded-md bg-indigo-100">▦</span>Campaigns</div>
           <div className="mt-auto rounded-xl bg-slate-50 p-4">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500"><span>PHASE 4</span><span>03 / 04</span></div>
-          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-200"><div className="h-full w-3/4 rounded-full bg-indigo-600" /></div>
-          <p className="mt-3 text-xs leading-5 text-slate-500">Company fit</p>
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500"><span>PHASE 5</span><span>04 / 05</span></div>
+          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-200"><div className="h-full w-4/5 rounded-full bg-indigo-600" /></div>
+          <p className="mt-3 text-xs leading-5 text-slate-500">Title fit</p>
         </div>
       </aside>
 
@@ -294,7 +327,7 @@ export default function Home() {
 
       {selected && <div className="fixed inset-0 z-30 flex justify-end bg-slate-950/35" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelected(null); }}><aside className="h-full w-full max-w-xl overflow-y-auto bg-white p-6 shadow-2xl sm:p-8"><div className="flex items-start justify-between"><div><p className="text-xs font-bold uppercase tracking-widest text-indigo-600">Campaign details</p><h2 className="mt-2 text-2xl font-semibold">{selected.campaign.name}</h2></div><button onClick={() => setSelected(null)} className="rounded-md px-2 py-1 text-xl text-slate-400 hover:bg-slate-100" aria-label="Close">×</button></div>
         <div className="mt-6 flex items-center justify-between"><Status value={selected.job?.status ?? selected.campaign.status} />{selected.job?.status === "running" ? <button onClick={() => void jobAction(selected.campaign.id, "pause")} className="rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold hover:bg-slate-50">Pause job</button> : selected.job?.status === "paused" ? <button onClick={() => void jobAction(selected.campaign.id, "resume")} className="rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700">Resume job</button> : null}</div>
-        <div className="mt-5 rounded-xl border border-slate-200 p-4"><div className="flex justify-between text-sm"><span className="font-medium">{selected.job?.stage === "company_fit" ? "Company fit" : "Import and preprocessing"}</span><span className="text-slate-500">{progress(selected.job)}%</span></div><div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${progress(selected.job)}%` }} /></div><p className="mt-2 text-xs text-slate-500">{selected.job?.lastCompletedRow.toLocaleString() ?? 0} of {selected.job?.totalRows.toLocaleString() ?? 0} {selected.job?.stage === "company_fit" ? "leads scored" : "CSV rows processed"}</p>{selected.job?.errorMessage && <p className="mt-3 text-sm text-rose-700">{selected.job.errorMessage}</p>}</div>
+        <div className="mt-5 rounded-xl border border-slate-200 p-4"><div className="flex justify-between text-sm"><span className="font-medium">{selected.job?.stage === "company_fit" ? "Company fit" : selected.job?.stage === "title_fit" ? "Title fit" : "Import and preprocessing"}</span><span className="text-slate-500">{progress(selected.job)}%</span></div><div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${progress(selected.job)}%` }} /></div><p className="mt-2 text-xs text-slate-500">{selected.job?.lastCompletedRow.toLocaleString() ?? 0} of {selected.job?.totalRows.toLocaleString() ?? 0} {selected.job?.stage === "company_fit" || selected.job?.stage === "title_fit" ? "leads scored" : "CSV rows processed"}</p>{selected.job?.errorMessage && <p className="mt-3 text-sm text-rose-700">{selected.job.errorMessage}</p>}</div>
         <section className="mt-7 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
           <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">Qualification prompts</h3><p className="mt-1 text-xs leading-5 text-slate-500">Generated from this campaign’s ICP after preprocessing. Edit them before fit scoring.</p></div>{selected.job?.status === "completed" && <button type="button" disabled={promptBusy} onClick={() => void regeneratePrompts()} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Regenerate from ICP</button>}</div>
           {selected.job?.status !== "completed" ? <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">Prompts will be generated when preprocessing finishes.</p> : <div className="mt-4 space-y-4">
@@ -308,11 +341,19 @@ export default function Home() {
           <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">Company fit</h3><p className="mt-1 text-xs leading-5 text-slate-500">Compare each remaining company with the campaign ICP. Results are saved in batches of up to 20.</p></div>{selected.job?.stage === "company_fit" && <Status value={selected.job.status} />}</div>
           {(selected.job?.status === "completed" || selected.job?.stage === "company_fit") && readyLeads > 0 ? <>
             <div className="mt-4 grid grid-cols-3 gap-2"><div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-700">Fit</p><p className="mt-1 text-xl font-semibold text-emerald-800">{companyFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-600">No fit</p><p className="mt-1 text-xl font-semibold text-slate-800">{companyNoFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-indigo-50 p-3"><p className="text-xs text-indigo-700">Pending</p><p className="mt-1 text-xl font-semibold text-indigo-800">{companyFitPending.toLocaleString()}</p></div></div>
-            <label className="mt-4 block"><span className="text-xs font-medium text-slate-700">Company-fit action token</span><input type="password" autoComplete="new-password" value={fitToken} onChange={(event) => setFitToken(event.target.value)} placeholder="API COMPANY_FIT_ACTION_TOKEN" className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" /></label>
+            <label className="mt-4 block"><span className="text-xs font-medium text-slate-700">Qualification action token</span><input type="password" autoComplete="new-password" value={fitToken} onChange={(event) => setFitToken(event.target.value)} placeholder="API COMPANY_FIT_ACTION_TOKEN" className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" /></label>
             <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="max-w-xs text-xs leading-5 text-slate-500">Company names/domains and available industry, size, location, and description facts go to your configured LLM provider. The token stays in this page session.</p><button type="button" disabled={!companyFitReady || !companyFitPending || promptDraftIsDirty || !fitToken.trim() || fitBusy} onClick={() => void startCompanyFit()} className="rounded-lg bg-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">{fitBusy ? "Starting…" : selected.job?.stage === "company_fit" && ["queued", "running", "paused"].includes(selected.job.status) ? "Company fit in progress" : "Run company fit"}</button></div>
             {promptDraftIsDirty && <p className="mt-2 text-xs text-amber-700">Save prompt edits before starting company fit.</p>}
           </> : selected.job?.status !== "completed" ? <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">Company fit becomes available after preprocessing completes.</p> : <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">No preprocessed leads are waiting for company fit.</p>}
           {fitNotice && <p className={`mt-3 text-xs ${fitNotice.includes("required") || fitNotice.includes("Could not") || fitNotice.includes("Configure") ? "text-rose-700" : "text-emerald-700"}`}>{fitNotice}</p>}
+        </section>
+        <section className="mt-5 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">Title fit</h3><p className="mt-1 text-xs leading-5 text-slate-500">Evaluate job titles only for leads whose companies passed company fit. Results are saved in batches of up to 20.</p></div>{selected.job?.stage === "title_fit" && <Status value={selected.job.status} />}</div>
+          {!hasCompanyFitResults ? <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">Title fit becomes available after company-fit scoring completes.</p> : <>
+            <div className="mt-4 grid grid-cols-3 gap-2"><div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-700">Fit</p><p className="mt-1 text-xl font-semibold text-emerald-800">{titleFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-600">No fit</p><p className="mt-1 text-xl font-semibold text-slate-800">{titleNoFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-indigo-50 p-3"><p className="text-xs text-indigo-700">Pending</p><p className="mt-1 text-xl font-semibold text-indigo-800">{titleFitPending.toLocaleString()}</p></div></div>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="max-w-xs text-xs leading-5 text-slate-500">Only job titles and the title-fit prompt are sent to your LLM provider. Contact names and email addresses stay in Pippo.</p><button type="button" disabled={titleFitPending === 0 || promptDraftIsDirty || !fitToken.trim() || titleFitBusy || ["queued", "running", "paused"].includes(selected.job?.status ?? "")} onClick={() => void startTitleFit()} className="rounded-lg bg-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">{titleFitBusy ? "Starting…" : selected.job?.stage === "title_fit" && ["queued", "running", "paused"].includes(selected.job.status) ? "Title fit in progress" : "Run title fit"}</button></div>
+            {titleFitNotice && <p className={`mt-3 text-xs ${titleFitNotice.includes("required") || titleFitNotice.includes("Could not") || titleFitNotice.includes("Enter") ? "text-rose-700" : "text-emerald-700"}`}>{titleFitNotice}</p>}
+          </>}
         </section>
         <h3 className="mt-7 font-semibold">Preprocessing summary</h3><div className="mt-3 grid grid-cols-2 gap-3">{[["Imported rows", selected.campaign.counts?.imported ?? 0], ["Ready for qualification", selected.campaign.counts?.remainingAfterPreprocessing ?? 0], ["Blank email", selected.campaign.counts?.blankEmailDropped ?? 0], ["Malformed email", selected.campaign.counts?.malformedEmailDropped ?? 0], ["Duplicate email", selected.campaign.counts?.duplicateEmailDropped ?? 0], ["CSV row errors", selected.campaign.counts?.importErrors ?? 0]].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-xl font-semibold">{Number(value).toLocaleString()}</p></div>)}</div>
         <h3 className="mt-7 font-semibold">Import row errors</h3>{selected.importErrors.length === 0 ? <p className="mt-2 text-sm text-slate-500">No malformed CSV rows recorded.</p> : <ul className="mt-3 space-y-2">{selected.importErrors.map((error) => <li key={error.id} className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"><span className="font-semibold">Row {error.rowNumber ?? "?"}:</span> {error.message}</li>)}</ul>}
