@@ -1,4 +1,5 @@
 import { serve } from "@hono/node-server";
+import { timingSafeEqual } from "node:crypto";
 import { config } from "dotenv";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -25,6 +26,7 @@ const worker = new ImportWorker(db);
 app.use("/api/*", cors({
   origin: process.env.WEB_ORIGIN ?? "http://localhost:3000",
   allowMethods: ["GET", "POST", "PATCH", "OPTIONS"],
+  allowHeaders: ["Content-Type", "Authorization"],
 }));
 app.use("/api/campaigns", bodyLimit({ maxSize: 32 * 1024 * 1024 }));
 
@@ -162,12 +164,66 @@ app.post("/api/campaigns/:id/prompts/regenerate", async (c) => {
   return c.json({ campaign: updated });
 });
 
+app.post("/api/campaigns/:id/company-fit", async (c) => {
+  const expectedToken = process.env.COMPANY_FIT_ACTION_TOKEN;
+  const providedToken = c.req.header("Authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+  if (!expectedToken) return c.json({ error: "Company-fit action is not configured on the API." }, 503);
+  const expected = Buffer.from(expectedToken);
+  const provided = Buffer.from(providedToken);
+  if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) {
+    return c.json({ error: "A valid company-fit action token is required." }, 401);
+  }
+  if (!process.env.LLM_API_KEY || !process.env.LLM_MODEL) {
+    return c.json({ error: "Configure LLM_API_KEY and LLM_MODEL in the API environment to run company fit." }, 503);
+  }
+  const campaignId = c.req.param("id");
+  const [campaign] = await db.select({
+    id: schema.campaigns.id,
+    companyFitPrompt: schema.campaigns.companyFitPrompt,
+  }).from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)).limit(1);
+  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+  if (!campaign.companyFitPrompt?.trim()) return c.json({ error: "Save a company-fit prompt before running company fit." }, 409);
+  const [activeJob] = await db.select({ id: schema.processingJobs.id })
+    .from(schema.processingJobs).where(and(
+      eq(schema.processingJobs.campaignId, campaignId),
+      sql`${schema.processingJobs.status} in ('queued', 'running', 'paused')`,
+    )).limit(1);
+  if (activeJob) return c.json({ error: "A campaign job is already queued or running." }, 409);
+  const [preprocessing] = await db.select({ id: schema.processingJobs.id })
+    .from(schema.processingJobs).where(and(
+      eq(schema.processingJobs.campaignId, campaignId),
+      eq(schema.processingJobs.stage, "completed"),
+      eq(schema.processingJobs.status, "completed"),
+    )).orderBy(desc(schema.processingJobs.createdAt)).limit(1);
+  if (!preprocessing) return c.json({ error: "Company fit is available after CSV preprocessing completes." }, 409);
+  const [pending] = await db.select({ count: sql<number>`count(*)::int` }).from(schema.leads)
+    .where(and(
+      eq(schema.leads.campaignId, campaignId),
+      eq(schema.leads.companyFit, "pending"),
+      sql`${schema.leads.dropReason} is null`,
+    ));
+  const totalRows = Number(pending.count);
+  if (!totalRows) return c.json({ error: "There are no unclassified leads ready for company fit." }, 409);
+  const [job] = await db.insert(schema.processingJobs).values({
+    campaignId,
+    status: "queued",
+    stage: "company_fit",
+    batchSize: 20,
+    totalRows,
+    lastCompletedRow: 0,
+    counts: {},
+  }).returning();
+  await db.update(schema.campaigns).set({ status: "queued", updatedAt: new Date() })
+    .where(eq(schema.campaigns.id, campaignId));
+  return c.json({ job }, 202);
+});
+
 app.post("/api/campaigns/:id/pause", async (c) => {
   const [job] = await db.update(schema.processingJobs)
     .set({ status: "paused", updatedAt: new Date() })
     .where(and(eq(schema.processingJobs.campaignId, c.req.param("id")), eq(schema.processingJobs.status, "running")))
     .returning();
-  if (!job) return c.json({ error: "No running import job found." }, 409);
+  if (!job) return c.json({ error: "No running campaign job found." }, 409);
   await db.update(schema.campaigns).set({ status: "paused", updatedAt: new Date() })
     .where(eq(schema.campaigns.id, job.campaignId));
   return c.json({ job });
@@ -178,7 +234,7 @@ app.post("/api/campaigns/:id/resume", async (c) => {
     .set({ status: "queued", updatedAt: new Date(), errorMessage: null })
     .where(and(eq(schema.processingJobs.campaignId, c.req.param("id")), eq(schema.processingJobs.status, "paused")))
     .returning();
-  if (!job) return c.json({ error: "No paused import job found." }, 409);
+  if (!job) return c.json({ error: "No paused campaign job found." }, 409);
   await db.update(schema.campaigns).set({ status: "queued", updatedAt: new Date() })
     .where(eq(schema.campaigns.id, job.campaignId));
   return c.json({ job }, 202);
