@@ -18,11 +18,14 @@ type Campaign = {
   status: string;
   totalLeads: number;
   icpFileName: string | null;
+  companyFitPrompt: string | null;
+  titleFitPrompt: string | null;
   createdAt: string;
   counts: Record<string, number> | null;
   job?: Job | null;
 };
 type CampaignDetails = { campaign: Campaign; job: Job | null; importErrors: Array<{ id: string; rowNumber: number | null; message: string }> };
+type PromptDrafts = { campaignId: string; companyFitPrompt: string; titleFitPrompt: string };
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 const statusStyle: Record<string, string> = {
@@ -56,6 +59,9 @@ export default function Home() {
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
   const [actionError, setActionError] = useState("");
+  const [promptDrafts, setPromptDrafts] = useState<PromptDrafts>({ campaignId: "", companyFitPrompt: "", titleFitPrompt: "" });
+  const [promptBusy, setPromptBusy] = useState(false);
+  const [promptNotice, setPromptNotice] = useState("");
 
   const loadCampaigns = useCallback(async () => {
     try {
@@ -128,6 +134,11 @@ export default function Home() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? "Could not open campaign.");
       setSelected(data as CampaignDetails);
+      setPromptDrafts({
+        campaignId: id,
+        companyFitPrompt: data.campaign.companyFitPrompt ?? "",
+        titleFitPrompt: data.campaign.titleFitPrompt ?? "",
+      });
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not open campaign.");
     }
@@ -145,6 +156,53 @@ export default function Home() {
     }
   }
 
+  async function savePrompts() {
+    if (!selected || promptDrafts.campaignId !== selected.campaign.id) return;
+    setPromptBusy(true);
+    setPromptNotice("");
+    try {
+      const response = await fetch(`${apiUrl}/api/campaigns/${selected.campaign.id}/prompts`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          companyFitPrompt: promptDrafts.companyFitPrompt,
+          titleFitPrompt: promptDrafts.titleFitPrompt,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "Could not save prompts.");
+      setSelected((current) => current ? { ...current, campaign: data.campaign } : current);
+      setPromptDrafts({ campaignId: selected.campaign.id, ...data.campaign });
+      setPromptNotice("Prompts saved to this campaign.");
+    } catch (error) {
+      setPromptNotice(error instanceof Error ? error.message : "Could not save prompts.");
+    } finally {
+      setPromptBusy(false);
+    }
+  }
+
+  async function regeneratePrompts() {
+    if (!selected) return;
+    setPromptBusy(true);
+    setPromptNotice("");
+    try {
+      const response = await fetch(`${apiUrl}/api/campaigns/${selected.campaign.id}/prompts/regenerate`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "Could not regenerate prompts.");
+      setSelected((current) => current ? { ...current, campaign: data.campaign } : current);
+      setPromptDrafts({
+        campaignId: selected.campaign.id,
+        companyFitPrompt: data.campaign.companyFitPrompt,
+        titleFitPrompt: data.campaign.titleFitPrompt,
+      });
+      setPromptNotice("Prompts regenerated from the campaign ICP.");
+    } catch (error) {
+      setPromptNotice(error instanceof Error ? error.message : "Could not regenerate prompts.");
+    } finally {
+      setPromptBusy(false);
+    }
+  }
+
   return (
     <main className="min-h-screen bg-[#f7f8fa] text-slate-900">
       <aside className="fixed inset-y-0 left-0 hidden w-[248px] flex-col border-r border-slate-200 bg-white px-5 py-6 lg:flex">
@@ -152,9 +210,9 @@ export default function Home() {
         <div className="mt-11 text-[10px] font-bold uppercase tracking-[0.17em] text-slate-400">Workspace</div>
         <div className="mt-3 flex items-center gap-3 rounded-lg bg-indigo-50 px-3 py-2.5 text-sm font-semibold text-indigo-700"><span className="grid size-7 place-items-center rounded-md bg-indigo-100">▦</span>Campaigns</div>
         <div className="mt-auto rounded-xl bg-slate-50 p-4">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500"><span>PHASE 2</span><span>01 / 04</span></div>
-          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-200"><div className="h-full w-1/4 rounded-full bg-indigo-600" /></div>
-          <p className="mt-3 text-xs leading-5 text-slate-500">Import and preprocessing</p>
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500"><span>PHASE 3</span><span>02 / 04</span></div>
+          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-200"><div className="h-full w-2/4 rounded-full bg-indigo-600" /></div>
+          <p className="mt-3 text-xs leading-5 text-slate-500">Prompt generation</p>
         </div>
       </aside>
 
@@ -199,6 +257,15 @@ export default function Home() {
       {selected && <div className="fixed inset-0 z-30 flex justify-end bg-slate-950/35" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelected(null); }}><aside className="h-full w-full max-w-xl overflow-y-auto bg-white p-6 shadow-2xl sm:p-8"><div className="flex items-start justify-between"><div><p className="text-xs font-bold uppercase tracking-widest text-indigo-600">Campaign details</p><h2 className="mt-2 text-2xl font-semibold">{selected.campaign.name}</h2></div><button onClick={() => setSelected(null)} className="rounded-md px-2 py-1 text-xl text-slate-400 hover:bg-slate-100" aria-label="Close">×</button></div>
         <div className="mt-6 flex items-center justify-between"><Status value={selected.job?.status ?? selected.campaign.status} />{selected.job?.status === "running" ? <button onClick={() => void jobAction(selected.campaign.id, "pause")} className="rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold hover:bg-slate-50">Pause import</button> : selected.job?.status === "paused" ? <button onClick={() => void jobAction(selected.campaign.id, "resume")} className="rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700">Resume import</button> : null}</div>
         <div className="mt-5 rounded-xl border border-slate-200 p-4"><div className="flex justify-between text-sm"><span className="font-medium">Import and preprocessing</span><span className="text-slate-500">{progress(selected.job)}%</span></div><div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${progress(selected.job)}%` }} /></div><p className="mt-2 text-xs text-slate-500">{selected.job?.lastCompletedRow.toLocaleString() ?? 0} of {selected.job?.totalRows.toLocaleString() ?? 0} CSV rows processed</p>{selected.job?.errorMessage && <p className="mt-3 text-sm text-rose-700">{selected.job.errorMessage}</p>}</div>
+        <section className="mt-7 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">Qualification prompts</h3><p className="mt-1 text-xs leading-5 text-slate-500">Generated from this campaign’s ICP after preprocessing. Edit them before fit scoring.</p></div>{selected.job?.status === "completed" && <button type="button" disabled={promptBusy} onClick={() => void regeneratePrompts()} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Regenerate from ICP</button>}</div>
+          {selected.job?.status !== "completed" ? <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">Prompts will be generated when preprocessing finishes.</p> : <div className="mt-4 space-y-4">
+            <label className="block"><span className="text-sm font-medium text-slate-700">Company-fit prompt</span><textarea rows={9} maxLength={20_000} value={promptDrafts.campaignId === selected.campaign.id ? promptDrafts.companyFitPrompt : selected.campaign.companyFitPrompt ?? ""} onChange={(event) => setPromptDrafts((draft) => ({ ...draft, campaignId: selected.campaign.id, companyFitPrompt: event.target.value }))} className="mt-2 w-full resize-y rounded-lg border border-slate-200 px-3 py-2.5 font-mono text-xs leading-5 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" /></label>
+            <label className="block"><span className="text-sm font-medium text-slate-700">Title-fit prompt</span><textarea rows={9} maxLength={20_000} value={promptDrafts.campaignId === selected.campaign.id ? promptDrafts.titleFitPrompt : selected.campaign.titleFitPrompt ?? ""} onChange={(event) => setPromptDrafts((draft) => ({ ...draft, campaignId: selected.campaign.id, titleFitPrompt: event.target.value }))} className="mt-2 w-full resize-y rounded-lg border border-slate-200 px-3 py-2.5 font-mono text-xs leading-5 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" /></label>
+            <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-xs text-slate-500">Prompts are stored with this campaign.</span><button type="button" disabled={promptBusy} onClick={() => void savePrompts()} className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50">{promptBusy ? "Saving…" : "Save prompts"}</button></div>
+          </div>}
+          {promptNotice && <p className={`mt-3 text-xs ${promptNotice.includes("Could not") || promptNotice.includes("must be") ? "text-rose-700" : "text-emerald-700"}`}>{promptNotice}</p>}
+        </section>
         <h3 className="mt-7 font-semibold">Preprocessing summary</h3><div className="mt-3 grid grid-cols-2 gap-3">{[["Imported rows", selected.job?.counts?.imported ?? 0], ["Ready for qualification", selected.job?.counts?.remainingAfterPreprocessing ?? 0], ["Blank email", selected.job?.counts?.blankEmailDropped ?? 0], ["Malformed email", selected.job?.counts?.malformedEmailDropped ?? 0], ["Duplicate email", selected.job?.counts?.duplicateEmailDropped ?? 0], ["CSV row errors", selected.job?.counts?.importErrors ?? 0]].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-xl font-semibold">{Number(value).toLocaleString()}</p></div>)}</div>
         <h3 className="mt-7 font-semibold">Import row errors</h3>{selected.importErrors.length === 0 ? <p className="mt-2 text-sm text-slate-500">No malformed CSV rows recorded.</p> : <ul className="mt-3 space-y-2">{selected.importErrors.map((error) => <li key={error.id} className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"><span className="font-semibold">Row {error.rowNumber ?? "?"}:</span> {error.message}</li>)}</ul>}
       </aside></div>}
