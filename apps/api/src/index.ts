@@ -11,6 +11,15 @@ import * as schema from "./db/schema.js";
 import { ImportWorker } from "./worker.js";
 import { generateQualificationPrompts } from "./prompts.js";
 
+function countCsvRows(buffer: Buffer) {
+  let lineBreaks = 0;
+  for (let index = 0; index < buffer.length; index += 1) {
+    const byte = buffer[index];
+    if (byte === 10 || (byte === 13 && buffer[index + 1] !== 10)) lineBreaks += 1;
+  }
+  return Math.max(0, lineBreaks - (buffer.length && buffer.at(-1) !== 10 && buffer.at(-1) !== 13 ? 0 : 1));
+}
+
 config({ path: "../../.env" });
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -100,8 +109,8 @@ app.post("/api/campaigns", async (c) => {
       campaignId: campaign.id,
       status: "queued",
       stage: "import",
-      batchSize: 100,
-      totalRows: Math.max(0, csvData.toString("utf8").split(/\r\n|\n|\r/).length - 1),
+      batchSize: 500,
+      totalRows: countCsvRows(csvData),
       counts: {},
     }).returning();
     return { campaign, job };
@@ -255,7 +264,7 @@ app.post("/api/campaigns/:id/company-fit", async (c) => {
     campaignId,
     status: "queued",
     stage: "company_fit",
-    batchSize: 5,
+    batchSize: 10,
     totalRows,
     lastCompletedRow: 0,
     counts: {},
@@ -313,7 +322,7 @@ app.post("/api/campaigns/:id/title-fit", async (c) => {
     campaignId,
     status: "queued",
     stage: "title_fit",
-    batchSize: 20,
+    batchSize: 40,
     totalRows,
     lastCompletedRow: 0,
     counts: {},
@@ -363,7 +372,7 @@ app.post("/api/campaigns/:id/post-fit-checks", async (c) => {
     campaignId,
     status: "queued",
     stage: "post_fit_checks",
-    batchSize: 100,
+    batchSize: 500,
     totalRows,
     lastCompletedRow: 0,
     counts: {},
