@@ -218,6 +218,58 @@ app.post("/api/campaigns/:id/company-fit", async (c) => {
   return c.json({ job }, 202);
 });
 
+app.post("/api/campaigns/:id/title-fit", async (c) => {
+  const expectedToken = process.env.TITLE_FIT_ACTION_TOKEN ?? process.env.COMPANY_FIT_ACTION_TOKEN;
+  const providedToken = c.req.header("Authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+  if (!expectedToken) return c.json({ error: "Title-fit action is not configured on the API." }, 503);
+  const expected = Buffer.from(expectedToken);
+  const provided = Buffer.from(providedToken);
+  if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) {
+    return c.json({ error: "A valid title-fit action token is required." }, 401);
+  }
+  if (!process.env.LLM_API_KEY || !process.env.LLM_MODEL) {
+    return c.json({ error: "Configure LLM_API_KEY and LLM_MODEL in the API environment to run title fit." }, 503);
+  }
+  const campaignId = c.req.param("id");
+  const [campaign] = await db.select({
+    id: schema.campaigns.id,
+    counts: schema.campaigns.counts,
+    titleFitPrompt: schema.campaigns.titleFitPrompt,
+  }).from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)).limit(1);
+  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+  if (!campaign.titleFitPrompt?.trim()) return c.json({ error: "Save a title-fit prompt before running title fit." }, 409);
+  if (!campaign.counts || !Object.hasOwn(campaign.counts, "companyFit") || !Object.hasOwn(campaign.counts, "companyNoFit")) {
+    return c.json({ error: "Complete company fit before running title fit." }, 409);
+  }
+  const [activeJob] = await db.select({ id: schema.processingJobs.id })
+    .from(schema.processingJobs).where(and(
+      eq(schema.processingJobs.campaignId, campaignId),
+      sql`${schema.processingJobs.status} in ('queued', 'running', 'paused')`,
+    )).limit(1);
+  if (activeJob) return c.json({ error: "A campaign job is already queued or running." }, 409);
+  const [pending] = await db.select({ count: sql<number>`count(*)::int` }).from(schema.leads)
+    .where(and(
+      eq(schema.leads.campaignId, campaignId),
+      eq(schema.leads.companyFit, "fit"),
+      eq(schema.leads.titleFit, "pending"),
+      sql`${schema.leads.dropReason} is null`,
+    ));
+  const totalRows = Number(pending.count);
+  if (!totalRows) return c.json({ error: "There are no company-fit leads waiting for title fit." }, 409);
+  const [job] = await db.insert(schema.processingJobs).values({
+    campaignId,
+    status: "queued",
+    stage: "title_fit",
+    batchSize: 20,
+    totalRows,
+    lastCompletedRow: 0,
+    counts: {},
+  }).returning();
+  await db.update(schema.campaigns).set({ status: "queued", updatedAt: new Date() })
+    .where(eq(schema.campaigns.id, campaignId));
+  return c.json({ job }, 202);
+});
+
 app.post("/api/campaigns/:id/pause", async (c) => {
   const [job] = await db.update(schema.processingJobs)
     .set({ status: "paused", updatedAt: new Date() })
