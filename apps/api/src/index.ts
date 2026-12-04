@@ -8,6 +8,7 @@ import { PDFParse } from "pdf-parse";
 import { createDatabase } from "./db/index.js";
 import * as schema from "./db/schema.js";
 import { ImportWorker } from "./worker.js";
+import { generateQualificationPrompts } from "./prompts.js";
 
 config({ path: "../../.env" });
 
@@ -23,7 +24,7 @@ const worker = new ImportWorker(db);
 
 app.use("/api/*", cors({
   origin: process.env.WEB_ORIGIN ?? "http://localhost:3000",
-  allowMethods: ["GET", "POST", "OPTIONS"],
+  allowMethods: ["GET", "POST", "PATCH", "OPTIONS"],
 }));
 app.use("/api/campaigns", bodyLimit({ maxSize: 32 * 1024 * 1024 }));
 
@@ -117,6 +118,48 @@ app.get("/api/campaigns/:id", async (c) => {
     .where(eq(schema.importErrors.campaignId, campaign.id))
     .orderBy(desc(schema.importErrors.createdAt)).limit(100);
   return c.json({ campaign, job: job ?? null, importErrors: errors });
+});
+
+app.patch("/api/campaigns/:id/prompts", async (c) => {
+  const campaignId = c.req.param("id");
+  const [job] = await db.select({ status: schema.processingJobs.status })
+    .from(schema.processingJobs).where(eq(schema.processingJobs.campaignId, campaignId)).limit(1);
+  if (!job) return c.json({ error: "Campaign not found." }, 404);
+  if (job.status !== "completed") return c.json({ error: "Prompts are editable after preprocessing completes." }, 409);
+  const body: unknown = await c.req.json();
+  if (!body || typeof body !== "object") {
+    return c.json({ error: "Provide both prompt strings." }, 400);
+  }
+  const prompts = body as Record<string, unknown>;
+  if (typeof prompts.companyFitPrompt !== "string" || typeof prompts.titleFitPrompt !== "string") {
+    return c.json({ error: "Provide both company-fit and title-fit prompts." }, 400);
+  }
+  const companyFitPrompt = prompts.companyFitPrompt.trim();
+  const titleFitPrompt = prompts.titleFitPrompt.trim();
+  if (!companyFitPrompt || !titleFitPrompt || companyFitPrompt.length > 20_000 || titleFitPrompt.length > 20_000) {
+    return c.json({ error: "Each prompt must be between 1 and 20,000 characters." }, 400);
+  }
+  const [campaign] = await db.update(schema.campaigns).set({
+    companyFitPrompt,
+    titleFitPrompt,
+    updatedAt: new Date(),
+  }).where(eq(schema.campaigns.id, campaignId)).returning();
+  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+  return c.json({ campaign });
+});
+
+app.post("/api/campaigns/:id/prompts/regenerate", async (c) => {
+  const [campaign] = await db.select({ id: schema.campaigns.id, icpText: schema.campaigns.icpText })
+    .from(schema.campaigns).where(eq(schema.campaigns.id, c.req.param("id"))).limit(1);
+  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+  if (!campaign.icpText) return c.json({ error: "Campaign ICP text is missing." }, 409);
+  const [job] = await db.select({ status: schema.processingJobs.status })
+    .from(schema.processingJobs).where(eq(schema.processingJobs.campaignId, campaign.id)).limit(1);
+  if (job?.status !== "completed") return c.json({ error: "Prompts can be regenerated after preprocessing completes." }, 409);
+  const prompts = generateQualificationPrompts(campaign.icpText);
+  const [updated] = await db.update(schema.campaigns).set({ ...prompts, updatedAt: new Date() })
+    .where(eq(schema.campaigns.id, campaign.id)).returning();
+  return c.json({ campaign: updated });
 });
 
 app.post("/api/campaigns/:id/pause", async (c) => {
