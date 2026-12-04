@@ -5,6 +5,7 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./db/schema.js";
 import { generateQualificationPrompts } from "./prompts.js";
 import { classifyCompanyBatch, companyFacts } from "./company-fit.js";
+import { classifyTitleBatch } from "./title-fit.js";
 
 type Db = NodePgDatabase<typeof schema>;
 type Counts = {
@@ -119,6 +120,10 @@ export class ImportWorker {
     if (!job || job.status !== "queued") return;
     if (job.stage === "company_fit") {
       await this.processCompanyFit(job);
+      return;
+    }
+    if (job.stage === "title_fit") {
+      await this.processTitleFit(job);
       return;
     }
     const [source] = await this.db.select().from(schema.campaignImports)
@@ -366,6 +371,113 @@ export class ImportWorker {
         await tx.update(schema.campaigns).set({
           status: "processing",
           counts: { ...(currentCampaign?.counts ?? {}), companyFit: Number(fitTotals.fit), companyNoFit: Number(fitTotals.noFit) },
+          updatedAt: new Date(),
+        }).where(eq(schema.campaigns.id, job.campaignId));
+      });
+      if (this.stopped) return;
+    }
+
+    const [current] = await this.db.select({ status: schema.processingJobs.status })
+      .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
+    if (!current || current.status === "paused") return;
+    await this.db.transaction(async (tx) => {
+      await tx.update(schema.processingJobs).set({
+        status: "completed",
+        stage: "completed",
+        counts,
+        completedAt: new Date(),
+        updatedAt: new Date(),
+      }).where(eq(schema.processingJobs.id, job.id));
+      await tx.update(schema.campaigns).set({ status: "completed", updatedAt: new Date() })
+        .where(eq(schema.campaigns.id, job.campaignId));
+    });
+  }
+
+  private async processTitleFit(job: typeof schema.processingJobs.$inferSelect) {
+    const apiKey = process.env.LLM_API_KEY;
+    const model = process.env.LLM_MODEL;
+    if (!apiKey || !model) throw new Error("Title fit requires LLM_API_KEY and LLM_MODEL in the API environment.");
+    const [campaign] = await this.db.select({ titleFitPrompt: schema.campaigns.titleFitPrompt })
+      .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+    if (!campaign?.titleFitPrompt?.trim()) throw new Error("Save a title-fit prompt before running title fit.");
+
+    await this.db.update(schema.processingJobs).set({
+      status: "running",
+      startedAt: job.startedAt ?? new Date(),
+      updatedAt: new Date(),
+      errorMessage: null,
+    }).where(eq(schema.processingJobs.id, job.id));
+    await this.db.update(schema.campaigns).set({ status: "processing", updatedAt: new Date() })
+      .where(eq(schema.campaigns.id, job.campaignId));
+
+    const counts = {
+      titleFit: Number(job.counts?.titleFit ?? 0),
+      titleNoFit: Number(job.counts?.titleNoFit ?? 0),
+    };
+    const batchSize = Math.min(Math.max(job.batchSize, 1), 20);
+    while (!this.stopped) {
+      const [current] = await this.db.select({ status: schema.processingJobs.status })
+        .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
+      if (!current || current.status === "paused") return;
+      const batch = await this.db.select({
+        id: schema.leads.id,
+        title: schema.leads.title,
+      }).from(schema.leads).where(and(
+        eq(schema.leads.campaignId, job.campaignId),
+        eq(schema.leads.companyFit, "fit"),
+        eq(schema.leads.titleFit, "pending"),
+        sql`${schema.leads.dropReason} is null`,
+      )).orderBy(asc(schema.leads.sourceRow)).limit(batchSize);
+      if (!batch.length) break;
+
+      const missingTitles = batch.filter((lead) => !lead.title?.trim());
+      const withTitles = batch.filter((lead): lead is typeof lead & { title: string } => Boolean(lead.title?.trim()));
+      const decisions = withTitles.length
+        ? await classifyTitleBatch({
+          prompt: campaign.titleFitPrompt,
+          apiKey,
+          model,
+          baseUrl: process.env.LLM_BASE_URL ?? "https://api.openai.com/v1",
+          candidates: withTitles.map(({ id, title }) => ({ id, title })),
+        })
+        : [];
+      decisions.push(...missingTitles.map(({ id }) => ({ id, decision: "no_fit" as const, reason: "Job title is missing." })));
+      for (const decision of decisions) {
+        if (decision.decision === "fit") counts.titleFit += 1;
+        else counts.titleNoFit += 1;
+      }
+
+      await this.db.transaction(async (tx) => {
+        for (const decision of decisions) {
+          await tx.update(schema.leads).set({
+            titleFit: decision.decision,
+            titleFitReason: decision.reason,
+            processedAt: new Date(),
+          }).where(and(
+            eq(schema.leads.id, decision.id),
+            eq(schema.leads.titleFit, "pending"),
+          ));
+        }
+        const [totals] = await tx.select({
+          fit: sql<number>`count(*) filter (where ${schema.leads.titleFit} = 'fit')::int`,
+          noFit: sql<number>`count(*) filter (where ${schema.leads.titleFit} = 'no_fit')::int`,
+        }).from(schema.leads).where(and(
+          eq(schema.leads.campaignId, job.campaignId),
+          eq(schema.leads.companyFit, "fit"),
+        ));
+        const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
+          .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+        const processed = counts.titleFit + counts.titleNoFit;
+        await tx.update(schema.processingJobs).set({
+          status: "running",
+          stage: "title_fit",
+          lastCompletedRow: processed,
+          counts,
+          updatedAt: new Date(),
+        }).where(eq(schema.processingJobs.id, job.id));
+        await tx.update(schema.campaigns).set({
+          status: "processing",
+          counts: { ...(currentCampaign?.counts ?? {}), titleFit: Number(totals.fit), titleNoFit: Number(totals.noFit) },
           updatedAt: new Date(),
         }).where(eq(schema.campaigns.id, job.campaignId));
       });
