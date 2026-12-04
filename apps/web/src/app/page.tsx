@@ -56,6 +56,46 @@ function progress(job: Job | null | undefined) {
   return Math.min(99, Math.round((job.lastCompletedRow / job.totalRows) * 100));
 }
 
+function stageLabel(job: Job | null | undefined) {
+  if (!job) return "Waiting to start";
+  if (job.status === "completed") {
+    if (Object.hasOwn(job.counts ?? {}, "qualified")) return "Qualified list ready";
+    if (Object.hasOwn(job.counts ?? {}, "titleFit")) return "Title fit complete";
+    if (Object.hasOwn(job.counts ?? {}, "companyFit")) return "Company fit complete";
+    return "Preprocessing complete";
+  }
+  const labels: Record<string, string> = {
+    import: "Importing leads",
+    preprocessing: "Preprocessing",
+    prompt_generation: "Generating prompts",
+    company_fit: "Company fit",
+    title_fit: "Title fit",
+    post_fit_checks: "Post-fit checks",
+  };
+  return labels[job.stage] ?? prettyStatus(job.stage);
+}
+
+function campaignProgress(job: Job | null | undefined) {
+  if (!job) return 0;
+  if (job.status === "completed") {
+    if (Object.hasOwn(job.counts ?? {}, "qualified")) return 100;
+    if (Object.hasOwn(job.counts ?? {}, "titleFit")) return 75;
+    if (Object.hasOwn(job.counts ?? {}, "companyFit")) return 50;
+    if (Object.hasOwn(job.counts ?? {}, "imported")) return 25;
+    return 0;
+  }
+  const stageStart: Record<string, number> = {
+    import: 0,
+    preprocessing: 0,
+    prompt_generation: 0.25,
+    company_fit: 0.25,
+    title_fit: 0.5,
+    post_fit_checks: 0.75,
+  };
+  const fraction = Math.min(0.999, progress(job) / 100);
+  return Math.round(((stageStart[job.stage] ?? 0) + fraction * 0.25) * 100);
+}
+
 export default function Home() {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [loading, setLoading] = useState(true);
@@ -145,6 +185,7 @@ export default function Home() {
   }, [selectedCampaignId, postFitComplete, qualifiedPage]);
 
   const totals = useMemo(() => campaigns.reduce((sum, campaign) => sum + (campaign.totalLeads ?? 0), 0), [campaigns]);
+  const qualifiedAcrossCampaigns = useMemo(() => campaigns.reduce((sum, campaign) => sum + (campaign.counts?.qualified ?? 0), 0), [campaigns]);
 
   async function createCampaign(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -350,11 +391,6 @@ export default function Home() {
         <Link href="/" className="flex items-center gap-2 text-[22px] font-bold tracking-tight">pippo<span className="-ml-2 text-indigo-600">.</span></Link>
         <div className="mt-11 text-[10px] font-bold uppercase tracking-[0.17em] text-slate-400">Workspace</div>
         <div className="mt-3 flex items-center gap-3 rounded-lg bg-indigo-50 px-3 py-2.5 text-sm font-semibold text-indigo-700"><span className="grid size-7 place-items-center rounded-md bg-indigo-100">▦</span>Campaigns</div>
-          <div className="mt-auto rounded-xl bg-slate-50 p-4">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500"><span>PHASE 6</span><span>05 / 06</span></div>
-          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-200"><div className="h-full w-5/6 rounded-full bg-indigo-600" /></div>
-          <p className="mt-3 text-xs leading-5 text-slate-500">Post-fit checks</p>
-        </div>
       </aside>
 
       <div className="lg:pl-[248px]">
@@ -371,16 +407,17 @@ export default function Home() {
 
           {actionError && <div className="mt-6 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{actionError}<button className="ml-3 font-semibold underline" onClick={() => setActionError("")}>Dismiss</button></div>}
 
-          <div className="mt-8 grid gap-4 sm:grid-cols-3">
+          <div className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <Metric label="Campaigns" value={campaigns.length.toLocaleString()} caption="All lead list projects" />
             <Metric label="Leads imported" value={totals.toLocaleString()} caption="Across all campaigns" />
-            <Metric label="In progress" value={campaigns.filter((campaign) => ["queued", "processing", "paused"].includes(campaign.status)).length.toLocaleString()} caption="Import and preprocessing jobs" />
+            <Metric label="In progress" value={campaigns.filter((campaign) => ["queued", "processing", "paused"].includes(campaign.status)).length.toLocaleString()} caption="Across the qualification pipeline" />
+            <Metric label="Qualified leads" value={qualifiedAcrossCampaigns.toLocaleString()} caption="Across completed post-fit checks" />
           </div>
 
           <section className="mt-8 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
             <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4 sm:px-6"><div><h2 className="font-semibold">Your campaigns</h2><p className="mt-1 text-xs text-slate-500">Track uploads, preprocessing and import quality.</p></div><span className="rounded-md border border-slate-200 px-2.5 py-1 text-xs text-slate-500">{campaigns.length} total</span></div>
             {loading ? <div className="p-10 text-center text-sm text-slate-500">Loading campaigns…</div> : campaigns.length === 0 ? <div className="px-6 py-16 text-center"><div className="mx-auto grid size-12 place-items-center rounded-xl bg-indigo-50 text-xl text-indigo-600">▦</div><h3 className="mt-4 font-semibold">No campaigns yet</h3><p className="mx-auto mt-2 max-w-sm text-sm leading-6 text-slate-500">Create a campaign with a lead CSV and your ideal customer profile PDF to begin.</p><button onClick={() => setShowCreate(true)} className="mt-5 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">Create your first campaign</button></div> : (
-              <div className="overflow-x-auto"><table className="w-full min-w-[740px] text-left text-sm"><thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-400"><tr><th className="px-6 py-3 font-semibold">Campaign</th><th className="px-4 py-3 font-semibold">Status</th><th className="px-4 py-3 font-semibold">Progress</th><th className="px-4 py-3 font-semibold">Leads</th><th className="px-4 py-3 font-semibold">Created</th><th className="px-6 py-3" /></tr></thead><tbody className="divide-y divide-slate-100">{campaigns.map((campaign) => <tr key={campaign.id} className="hover:bg-slate-50/70"><td className="px-6 py-4"><button onClick={() => void openCampaign(campaign.id)} className="text-left font-semibold text-slate-800 hover:text-indigo-700">{campaign.name}</button><div className="mt-1 text-xs text-slate-400">ICP · {campaign.icpFileName ?? "PDF"}</div></td><td className="px-4 py-4"><Status value={campaign.status} /></td><td className="w-48 px-4 py-4"><div className="flex items-center gap-2"><div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${progress(campaign.job)}%` }} /></div><span className="w-8 text-right text-xs text-slate-500">{progress(campaign.job)}%</span></div></td><td className="px-4 py-4 font-medium text-slate-700">{campaign.totalLeads.toLocaleString()}</td><td className="px-4 py-4 text-xs text-slate-500">{new Date(campaign.createdAt).toLocaleDateString()}</td><td className="px-6 py-4 text-right"><button onClick={() => void openCampaign(campaign.id)} className="text-slate-400 hover:text-indigo-600" aria-label={`Open ${campaign.name}`}>→</button></td></tr>)}</tbody></table></div>
+              <div className="overflow-x-auto"><table className="w-full min-w-[740px] text-left text-sm"><thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-400"><tr><th className="px-6 py-3 font-semibold">Campaign</th><th className="px-4 py-3 font-semibold">Status</th><th className="px-4 py-3 font-semibold">Current stage</th><th className="px-4 py-3 font-semibold">Leads</th><th className="px-4 py-3 font-semibold">Created</th><th className="px-6 py-3" /></tr></thead><tbody className="divide-y divide-slate-100">{campaigns.map((campaign) => <tr key={campaign.id} className="hover:bg-slate-50/70"><td className="px-6 py-4"><button onClick={() => void openCampaign(campaign.id)} className="text-left font-semibold text-slate-800 hover:text-indigo-700">{campaign.name}</button><div className="mt-1 text-xs text-slate-400">ICP · {campaign.icpFileName ?? "PDF"}</div></td><td className="px-4 py-4"><Status value={campaign.status} /></td><td className="w-52 px-4 py-4"><div className="mb-1.5 text-xs text-slate-500">{stageLabel(campaign.job)}</div><div className="flex items-center gap-2"><div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${campaignProgress(campaign.job)}%` }} /></div><span className="w-8 text-right text-xs text-slate-500">{campaignProgress(campaign.job)}%</span></div></td><td className="px-4 py-4 font-medium text-slate-700">{campaign.totalLeads.toLocaleString()}</td><td className="px-4 py-4 text-xs text-slate-500">{new Date(campaign.createdAt).toLocaleDateString()}</td><td className="px-6 py-4 text-right"><button onClick={() => void openCampaign(campaign.id)} className="text-slate-400 hover:text-indigo-600" aria-label={`Open ${campaign.name}`}>→</button></td></tr>)}</tbody></table></div>
             )}
           </section>
           <p className="mt-5 text-center text-xs text-slate-400">Email preprocessing removes blank, malformed and duplicate addresses. Company-fit scoring runs in background batches.</p>
@@ -437,7 +474,7 @@ export default function Home() {
           <details className="border-b border-slate-100 px-4 py-3 sm:px-5"><summary className="cursor-pointer text-sm font-medium text-slate-700">Qualification prompts used</summary><div className="mt-3 space-y-3"><div><p className="text-xs font-semibold text-slate-500">Company fit</p><pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs leading-5">{selected.campaign.companyFitPrompt}</pre></div><div><p className="text-xs font-semibold text-slate-500">Title fit</p><pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs leading-5">{selected.campaign.titleFitPrompt}</pre></div></div></details>
           {qualifiedLeads.length === 0 ? <p className="px-5 py-10 text-center text-sm text-slate-500">No leads passed all qualification and data checks.</p> : <><div className="overflow-x-auto"><table className="w-full min-w-[680px] text-left text-sm"><thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-400"><tr><th className="px-5 py-3 font-semibold">Name</th><th className="px-4 py-3 font-semibold">Title</th><th className="px-4 py-3 font-semibold">Company</th><th className="px-4 py-3 font-semibold">Email</th></tr></thead><tbody className="divide-y divide-slate-100">{qualifiedLeads.map((lead) => <tr key={lead.id}><td className="px-5 py-3 font-medium text-slate-800">{lead.fullName ?? "—"}</td><td className="px-4 py-3 text-slate-600">{lead.title ?? "—"}</td><td className="px-4 py-3 text-slate-600">{lead.company ?? "—"}</td><td className="px-4 py-3 text-slate-600">{lead.email ?? "—"}</td></tr>)}</tbody></table></div><div className="flex items-center justify-between border-t border-slate-100 px-5 py-3 text-xs text-slate-500"><span>Showing {qualifiedTotal === 0 ? 0 : qualifiedPage * 25 + 1}–{Math.min(qualifiedPage * 25 + qualifiedLeads.length, qualifiedTotal)} of {qualifiedTotal.toLocaleString()}</span><div className="flex gap-2"><button type="button" disabled={qualifiedPage === 0} onClick={() => setQualifiedPage((page) => Math.max(0, page - 1))} className="rounded-md border border-slate-200 px-3 py-1.5 disabled:opacity-40">Previous</button><button type="button" disabled={(qualifiedPage + 1) * 25 >= qualifiedTotal} onClick={() => setQualifiedPage((page) => page + 1)} className="rounded-md border border-slate-200 px-3 py-1.5 disabled:opacity-40">Next</button></div></div></>}
         </section>}
-        <h3 className="mt-7 font-semibold">Preprocessing summary</h3><div className="mt-3 grid grid-cols-2 gap-3">{[["Imported rows", selected.campaign.counts?.imported ?? 0], ["Ready for qualification", selected.campaign.counts?.remainingAfterPreprocessing ?? 0], ["Blank email", selected.campaign.counts?.blankEmailDropped ?? 0], ["Malformed email", selected.campaign.counts?.malformedEmailDropped ?? 0], ["Duplicate email", selected.campaign.counts?.duplicateEmailDropped ?? 0], ["Company fit", selected.campaign.counts?.companyFit ?? 0], ["Company no-fit", selected.campaign.counts?.companyNoFit ?? 0], ["Title fit", selected.campaign.counts?.titleFit ?? 0], ["Title no-fit", selected.campaign.counts?.titleNoFit ?? 0], ["Personal email drops", selected.campaign.counts?.personalEmailDropped ?? 0], ["Domain mismatch drops", selected.campaign.counts?.domainMismatchDropped ?? 0], ["Final qualified", selected.campaign.counts?.qualified ?? 0], ["CSV row errors", selected.campaign.counts?.importErrors ?? 0]].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-xl font-semibold">{Number(value).toLocaleString()}</p></div>)}</div>
+        <h3 className="mt-7 font-semibold">Processing summary</h3><p className="mt-1 text-xs leading-5 text-slate-500">Counts update as each processing batch is saved.</p><div className="mt-3 grid grid-cols-2 gap-3">{[["Total imported leads", selected.campaign.counts?.imported ?? 0], ["Remaining after preprocessing", selected.campaign.counts?.remainingAfterPreprocessing ?? 0], ["Blank email drops", selected.campaign.counts?.blankEmailDropped ?? 0], ["Malformed email drops", selected.campaign.counts?.malformedEmailDropped ?? 0], ["Duplicate email drops", selected.campaign.counts?.duplicateEmailDropped ?? 0], ["Company fit", selected.campaign.counts?.companyFit ?? 0], ["Company no-fit", selected.campaign.counts?.companyNoFit ?? 0], ["Title fit", selected.campaign.counts?.titleFit ?? 0], ["Title no-fit", selected.campaign.counts?.titleNoFit ?? 0], ["Personal email drops", selected.campaign.counts?.personalEmailDropped ?? 0], ["Domain mismatch drops", selected.campaign.counts?.domainMismatchDropped ?? 0], ["Final qualified leads", selected.campaign.counts?.qualified ?? 0], ["CSV row errors", selected.campaign.counts?.importErrors ?? 0]].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-xl font-semibold">{Number(value).toLocaleString()}</p></div>)}</div>
         <h3 className="mt-7 font-semibold">Import row errors</h3>{selected.importErrors.length === 0 ? <p className="mt-2 text-sm text-slate-500">No malformed CSV rows recorded.</p> : <ul className="mt-3 space-y-2">{selected.importErrors.map((error) => <li key={error.id} className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"><span className="font-semibold">Row {error.rowNumber ?? "?"}:</span> {error.message}</li>)}</ul>}
       </aside></div>}
     </main>
