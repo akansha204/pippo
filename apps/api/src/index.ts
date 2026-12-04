@@ -208,7 +208,7 @@ app.post("/api/campaigns/:id/company-fit", async (c) => {
     campaignId,
     status: "queued",
     stage: "company_fit",
-    batchSize: 20,
+    batchSize: 5,
     totalRows,
     lastCompletedRow: 0,
     counts: {},
@@ -434,7 +434,7 @@ app.post("/api/campaigns/:id/resume", async (c) => {
   return c.json({ job }, 202);
 });
 
-const port = Number(process.env.API_PORT ?? 4000);
+const port = Number(process.env.PORT ?? process.env.API_PORT ?? 4000);
 worker.start();
 serve({ fetch: app.fetch, port }, (info) => {
   console.log(`Pippo API listening on http://localhost:${info.port}`);

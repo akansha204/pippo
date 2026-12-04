@@ -108,13 +108,18 @@ export class ImportWorker {
       await this.run(job.id);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Import failed";
-      await this.db.update(schema.processingJobs)
-        .set({ status: "failed", errorMessage: message.slice(0, 1000), updatedAt: new Date() })
-        .where(eq(schema.processingJobs.id, job.id));
-      await this.db.update(schema.campaigns)
-        .set({ status: "failed", updatedAt: new Date() })
-        .where(eq(schema.campaigns.id, job.campaignId));
-      console.error(`Processing job ${job.id} failed: ${message}`);
+      const failed = await this.db.transaction(async (tx) => {
+        const [updated] = await tx.update(schema.processingJobs)
+          .set({ status: "failed", errorMessage: message.slice(0, 1000), updatedAt: new Date() })
+          .where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")))
+          .returning({ id: schema.processingJobs.id });
+        if (!updated) return false;
+        await tx.update(schema.campaigns)
+          .set({ status: "failed", updatedAt: new Date() })
+          .where(eq(schema.campaigns.id, job.campaignId));
+        return true;
+      });
+      if (failed) console.error(`Processing job ${job.id} failed: ${message}`);
     } finally {
       this.active = false;
     }
@@ -124,6 +129,20 @@ export class ImportWorker {
     const [job] = await this.db.select().from(schema.processingJobs)
       .where(eq(schema.processingJobs.id, jobId)).limit(1);
     if (!job || job.status !== "queued") return;
+    const claimed = await this.db.transaction(async (tx) => {
+      const [updated] = await tx.update(schema.processingJobs).set({
+        status: "running",
+        startedAt: job.startedAt ?? new Date(),
+        updatedAt: new Date(),
+        errorMessage: null,
+      }).where(and(eq(schema.processingJobs.id, jobId), eq(schema.processingJobs.status, "queued")))
+        .returning({ id: schema.processingJobs.id });
+      if (!updated) return false;
+      await tx.update(schema.campaigns).set({ status: "processing", updatedAt: new Date() })
+        .where(eq(schema.campaigns.id, job.campaignId));
+      return true;
+    });
+    if (!claimed) return;
     if (job.stage === "company_fit") {
       await this.processCompanyFit(job);
       return;
@@ -139,13 +158,6 @@ export class ImportWorker {
     const [source] = await this.db.select().from(schema.campaignImports)
       .where(eq(schema.campaignImports.campaignId, job.campaignId)).limit(1);
     if (!source) throw new Error("Uploaded CSV source is missing");
-    await this.db.update(schema.processingJobs).set({
-      status: "running",
-      startedAt: job.startedAt ?? new Date(),
-      updatedAt: new Date(),
-    }).where(eq(schema.processingJobs.id, jobId));
-    await this.db.update(schema.campaigns).set({ status: "processing", updatedAt: new Date() })
-      .where(eq(schema.campaigns.id, job.campaignId));
 
     const prior = (job.counts ?? {}) as Partial<Counts>;
     const counts = { ...emptyCounts(), ...prior };
@@ -304,24 +316,15 @@ export class ImportWorker {
       .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
     if (!campaign?.companyFitPrompt?.trim()) throw new Error("Save a company-fit prompt before running company fit.");
 
-    await this.db.update(schema.processingJobs).set({
-      status: "running",
-      startedAt: job.startedAt ?? new Date(),
-      updatedAt: new Date(),
-      errorMessage: null,
-    }).where(eq(schema.processingJobs.id, job.id));
-    await this.db.update(schema.campaigns).set({ status: "processing", updatedAt: new Date() })
-      .where(eq(schema.campaigns.id, job.campaignId));
-
     const counts = {
       companyFit: Number(job.counts?.companyFit ?? 0),
       companyNoFit: Number(job.counts?.companyNoFit ?? 0),
     };
-    const batchSize = Math.min(Math.max(job.batchSize, 1), 20);
+    const batchSize = Math.min(Math.max(job.batchSize, 1), 5);
     while (!this.stopped) {
       const [current] = await this.db.select({ status: schema.processingJobs.status })
         .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
-      if (!current || current.status === "paused") return;
+      if (!current || current.status !== "running") return;
       const batch = await this.db.select({
         id: schema.leads.id,
         company: schema.leads.company,
@@ -348,12 +351,18 @@ export class ImportWorker {
           facts: companyFacts(lead.rawData ?? {}),
         })),
       });
+      const [afterModel] = await this.db.select({ status: schema.processingJobs.status })
+        .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
+      if (!afterModel || afterModel.status !== "running") return;
       for (const decision of decisions) {
         if (decision.decision === "fit") counts.companyFit += 1;
         else counts.companyNoFit += 1;
       }
 
-      await this.db.transaction(async (tx) => {
+      const applied = await this.db.transaction(async (tx) => {
+        const [activeJob] = await tx.select({ status: schema.processingJobs.status })
+          .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
+        if (!activeJob || activeJob.status !== "running") return false;
         for (const decision of decisions) {
           await tx.update(schema.leads).set({
             companyFit: decision.decision,
@@ -377,20 +386,25 @@ export class ImportWorker {
           lastCompletedRow: processed,
           counts,
           updatedAt: new Date(),
-        }).where(eq(schema.processingJobs.id, job.id));
+        }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
         await tx.update(schema.campaigns).set({
           status: "processing",
           counts: { ...(currentCampaign?.counts ?? {}), companyFit: Number(fitTotals.fit), companyNoFit: Number(fitTotals.noFit) },
           updatedAt: new Date(),
         }).where(eq(schema.campaigns.id, job.campaignId));
+        return true;
       });
+      if (!applied) return;
       if (this.stopped) return;
     }
 
     const [current] = await this.db.select({ status: schema.processingJobs.status })
       .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
-    if (!current || current.status === "paused") return;
+    if (!current || current.status !== "running") return;
     await this.db.transaction(async (tx) => {
+      const [activeJob] = await tx.select({ status: schema.processingJobs.status })
+        .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
+      if (!activeJob || activeJob.status !== "running") return;
       const [fitTotals] = await tx.select({
         fit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'fit')::int`,
         noFit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'no_fit')::int`,
@@ -403,7 +417,7 @@ export class ImportWorker {
         counts,
         completedAt: new Date(),
         updatedAt: new Date(),
-      }).where(eq(schema.processingJobs.id, job.id));
+      }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
       await tx.update(schema.campaigns).set({
         status: "completed",
         counts: { ...(currentCampaign?.counts ?? {}), companyFit: Number(fitTotals.fit), companyNoFit: Number(fitTotals.noFit) },
@@ -421,15 +435,6 @@ export class ImportWorker {
       .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
     if (!campaign?.titleFitPrompt?.trim()) throw new Error("Save a title-fit prompt before running title fit.");
 
-    await this.db.update(schema.processingJobs).set({
-      status: "running",
-      startedAt: job.startedAt ?? new Date(),
-      updatedAt: new Date(),
-      errorMessage: null,
-    }).where(eq(schema.processingJobs.id, job.id));
-    await this.db.update(schema.campaigns).set({ status: "processing", updatedAt: new Date() })
-      .where(eq(schema.campaigns.id, job.campaignId));
-
     const counts = {
       titleFit: Number(job.counts?.titleFit ?? 0),
       titleNoFit: Number(job.counts?.titleNoFit ?? 0),
@@ -438,7 +443,7 @@ export class ImportWorker {
     while (!this.stopped) {
       const [current] = await this.db.select({ status: schema.processingJobs.status })
         .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
-      if (!current || current.status === "paused") return;
+      if (!current || current.status !== "running") return;
       const batch = await this.db.select({
         id: schema.leads.id,
         title: schema.leads.title,
@@ -462,12 +467,18 @@ export class ImportWorker {
         })
         : [];
       decisions.push(...missingTitles.map(({ id }) => ({ id, decision: "no_fit" as const, reason: "Job title is missing." })));
+      const [afterModel] = await this.db.select({ status: schema.processingJobs.status })
+        .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
+      if (!afterModel || afterModel.status !== "running") return;
       for (const decision of decisions) {
         if (decision.decision === "fit") counts.titleFit += 1;
         else counts.titleNoFit += 1;
       }
 
-      await this.db.transaction(async (tx) => {
+      const applied = await this.db.transaction(async (tx) => {
+        const [activeJob] = await tx.select({ status: schema.processingJobs.status })
+          .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
+        if (!activeJob || activeJob.status !== "running") return false;
         for (const decision of decisions) {
           await tx.update(schema.leads).set({
             titleFit: decision.decision,
@@ -494,20 +505,25 @@ export class ImportWorker {
           lastCompletedRow: processed,
           counts,
           updatedAt: new Date(),
-        }).where(eq(schema.processingJobs.id, job.id));
+        }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
         await tx.update(schema.campaigns).set({
           status: "processing",
           counts: { ...(currentCampaign?.counts ?? {}), titleFit: Number(totals.fit), titleNoFit: Number(totals.noFit) },
           updatedAt: new Date(),
         }).where(eq(schema.campaigns.id, job.campaignId));
+        return true;
       });
+      if (!applied) return;
       if (this.stopped) return;
     }
 
     const [current] = await this.db.select({ status: schema.processingJobs.status })
       .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
-    if (!current || current.status === "paused") return;
+    if (!current || current.status !== "running") return;
     await this.db.transaction(async (tx) => {
+      const [activeJob] = await tx.select({ status: schema.processingJobs.status })
+        .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
+      if (!activeJob || activeJob.status !== "running") return;
       const [totals] = await tx.select({
         fit: sql<number>`count(*) filter (where ${schema.leads.titleFit} = 'fit')::int`,
         noFit: sql<number>`count(*) filter (where ${schema.leads.titleFit} = 'no_fit')::int`,
@@ -523,7 +539,7 @@ export class ImportWorker {
         counts,
         completedAt: new Date(),
         updatedAt: new Date(),
-      }).where(eq(schema.processingJobs.id, job.id));
+      }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
       await tx.update(schema.campaigns).set({
         status: "completed",
         counts: { ...(currentCampaign?.counts ?? {}), titleFit: Number(totals.fit), titleNoFit: Number(totals.noFit) },
@@ -534,20 +550,11 @@ export class ImportWorker {
   }
 
   private async processPostFitChecks(job: typeof schema.processingJobs.$inferSelect) {
-    await this.db.update(schema.processingJobs).set({
-      status: "running",
-      startedAt: job.startedAt ?? new Date(),
-      updatedAt: new Date(),
-      errorMessage: null,
-    }).where(eq(schema.processingJobs.id, job.id));
-    await this.db.update(schema.campaigns).set({ status: "processing", updatedAt: new Date() })
-      .where(eq(schema.campaigns.id, job.campaignId));
-
     const batchSize = Math.min(Math.max(job.batchSize, 1), 500);
     while (!this.stopped) {
       const [current] = await this.db.select({ status: schema.processingJobs.status })
         .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
-      if (!current || current.status === "paused") return;
+      if (!current || current.status !== "running") return;
       const batch = await this.db.select({
         id: schema.leads.id,
         email: schema.leads.email,
@@ -631,7 +638,7 @@ export class ImportWorker {
 
     const [current] = await this.db.select({ status: schema.processingJobs.status })
       .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
-    if (!current || current.status === "paused") return;
+    if (!current || current.status !== "running") return;
     await this.db.transaction(async (tx) => {
       const [totals] = await tx.select({
         checked: sql<number>`count(*) filter (where ${schema.leads.postFitChecked})::int`,

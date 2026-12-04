@@ -1,3 +1,5 @@
+import { requestLlmCompletion } from "./llm-request.js";
+
 export type TitleFitDecision = {
   id: string;
   decision: "fit" | "no_fit";
@@ -12,14 +14,11 @@ export async function classifyTitleBatch(args: {
   model: string;
 }): Promise<TitleFitDecision[]> {
   const endpoint = `${args.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${args.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    signal: AbortSignal.timeout(60_000),
-    body: JSON.stringify({
+  const response = await requestLlmCompletion({
+    label: "Title-fit",
+    endpoint,
+    apiKey: args.apiKey,
+    body: {
       model: args.model,
       temperature: 0,
       response_format: { type: "json_object" },
@@ -33,9 +32,8 @@ export async function classifyTitleBatch(args: {
           content: `Campaign title-fit criteria:\n${args.prompt}\n\nJob titles to evaluate:\n${JSON.stringify(args.candidates)}`,
         },
       ],
-    }),
+    },
   });
-  if (!response.ok) throw new Error(`Title-fit model request failed with status ${response.status}.`);
   const payload = await response.json() as { choices?: Array<{ message?: { content?: string | null } }> };
   const content = payload.choices?.[0]?.message?.content?.trim()
     .replace(/^```(?:json)?\s*/i, "")
