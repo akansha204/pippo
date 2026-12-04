@@ -117,6 +117,7 @@ export const leads = pgTable(
     company: text("company"),
     companyDomain: text("company_domain"),
     companyFit: fitStatus("company_fit").default("pending").notNull(),
+    companyFitReason: text("company_fit_reason"),
     titleFit: fitStatus("title_fit").default("pending").notNull(),
     dropReason: text("drop_reason"),
     processedAt: timestamp("processed_at", { withTimezone: true }),
