@@ -119,7 +119,54 @@ app.get("/api/campaigns/:id", async (c) => {
   const errors = await db.select().from(schema.importErrors)
     .where(eq(schema.importErrors.campaignId, campaign.id))
     .orderBy(desc(schema.importErrors.createdAt)).limit(100);
-  return c.json({ campaign, job: job ?? null, importErrors: errors });
+  const [files] = await db.select({ csvFileName: schema.campaignImports.csvFileName })
+    .from(schema.campaignImports).where(eq(schema.campaignImports.campaignId, campaign.id)).limit(1);
+  return c.json({ campaign, job: job ?? null, importErrors: errors, files: { csvFileName: files?.csvFileName ?? null, icpFileName: campaign.icpFileName } });
+});
+
+app.get("/api/campaigns/:id/leads", async (c) => {
+  const campaignId = c.req.param("id");
+  const [campaign] = await db.select({ id: schema.campaigns.id })
+    .from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)).limit(1);
+  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+  const requestedLimit = Number.parseInt(c.req.query("limit") ?? "25", 10);
+  const requestedOffset = Number.parseInt(c.req.query("offset") ?? "0", 10);
+  const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 25;
+  const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
+  const companyFit = c.req.query("companyFit");
+  const titleFit = c.req.query("titleFit");
+  const where = and(
+    eq(schema.leads.campaignId, campaignId),
+    ...(companyFit && ["fit", "no_fit", "pending", "dropped"].includes(companyFit) ? [eq(schema.leads.companyFit, companyFit as "fit" | "no_fit" | "pending" | "dropped")] : []),
+    ...(titleFit && ["fit", "no_fit", "pending", "dropped"].includes(titleFit) ? [eq(schema.leads.titleFit, titleFit as "fit" | "no_fit" | "pending" | "dropped")] : []),
+  );
+  const [total] = await db.select({ count: sql<number>`count(*)::int` }).from(schema.leads).where(where);
+  const leads = await db.select({
+    id: schema.leads.id,
+    email: schema.leads.email,
+    firstName: schema.leads.firstName,
+    lastName: schema.leads.lastName,
+    fullName: schema.leads.fullName,
+    title: schema.leads.title,
+    company: schema.leads.company,
+    companyDomain: schema.leads.companyDomain,
+    companyFit: schema.leads.companyFit,
+    titleFit: schema.leads.titleFit,
+    dropReason: schema.leads.dropReason,
+  }).from(schema.leads).where(where).orderBy(schema.leads.sourceRow).limit(limit).offset(offset);
+  return c.json({ leads, total: Number(total.count), limit, offset });
+});
+
+app.get("/api/campaigns/:id/files/csv", async (c) => {
+  const [file] = await db.select({ csvFileName: schema.campaignImports.csvFileName, csvData: schema.campaignImports.csvData })
+    .from(schema.campaignImports).where(eq(schema.campaignImports.campaignId, c.req.param("id"))).limit(1);
+  if (!file) return c.json({ error: "Campaign or source CSV not found." }, 404);
+  const safeName = file.csvFileName.replace(/[\r\n"\\]/g, "_");
+  return c.body(new Uint8Array(file.csvData), 200, {
+    "Content-Type": "text/csv; charset=utf-8",
+    "Content-Disposition": `attachment; filename="${safeName}"`,
+    "Cache-Control": "no-store",
+  });
 });
 
 app.patch("/api/campaigns/:id/prompts", async (c) => {
