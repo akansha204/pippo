@@ -1,9 +1,10 @@
 import { Readable } from "node:stream";
 import { Parser } from "csv-parse";
-import { and, asc, eq, isNotNull } from "drizzle-orm";
+import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./db/schema.js";
 import { generateQualificationPrompts } from "./prompts.js";
+import { classifyCompanyBatch, companyFacts } from "./company-fit.js";
 
 type Db = NodePgDatabase<typeof schema>;
 type Counts = {
@@ -106,7 +107,7 @@ export class ImportWorker {
       await this.db.update(schema.campaigns)
         .set({ status: "failed", updatedAt: new Date() })
         .where(eq(schema.campaigns.id, job.campaignId));
-      console.error(`Import job ${job.id} failed: ${message}`);
+      console.error(`Processing job ${job.id} failed: ${message}`);
     } finally {
       this.active = false;
     }
@@ -116,6 +117,10 @@ export class ImportWorker {
     const [job] = await this.db.select().from(schema.processingJobs)
       .where(eq(schema.processingJobs.id, jobId)).limit(1);
     if (!job || job.status !== "queued") return;
+    if (job.stage === "company_fit") {
+      await this.processCompanyFit(job);
+      return;
+    }
     const [source] = await this.db.select().from(schema.campaignImports)
       .where(eq(schema.campaignImports.campaignId, job.campaignId)).limit(1);
     if (!source) throw new Error("Uploaded CSV source is missing");
@@ -274,5 +279,112 @@ export class ImportWorker {
     } finally {
       parser.destroy();
     }
+  }
+
+  private async processCompanyFit(job: typeof schema.processingJobs.$inferSelect) {
+    const apiKey = process.env.LLM_API_KEY;
+    const model = process.env.LLM_MODEL;
+    if (!apiKey || !model) throw new Error("Company-fit requires LLM_API_KEY and LLM_MODEL in the API environment.");
+    const [campaign] = await this.db.select({ companyFitPrompt: schema.campaigns.companyFitPrompt })
+      .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+    if (!campaign?.companyFitPrompt?.trim()) throw new Error("Save a company-fit prompt before running company fit.");
+
+    await this.db.update(schema.processingJobs).set({
+      status: "running",
+      startedAt: job.startedAt ?? new Date(),
+      updatedAt: new Date(),
+      errorMessage: null,
+    }).where(eq(schema.processingJobs.id, job.id));
+    await this.db.update(schema.campaigns).set({ status: "processing", updatedAt: new Date() })
+      .where(eq(schema.campaigns.id, job.campaignId));
+
+    const counts = {
+      companyFit: Number(job.counts?.companyFit ?? 0),
+      companyNoFit: Number(job.counts?.companyNoFit ?? 0),
+    };
+    const batchSize = Math.min(Math.max(job.batchSize, 1), 20);
+    while (!this.stopped) {
+      const [current] = await this.db.select({ status: schema.processingJobs.status })
+        .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
+      if (!current || current.status === "paused") return;
+      const batch = await this.db.select({
+        id: schema.leads.id,
+        company: schema.leads.company,
+        companyDomain: schema.leads.companyDomain,
+        rawData: schema.leads.rawData,
+      }).from(schema.leads)
+        .where(and(
+          eq(schema.leads.campaignId, job.campaignId),
+          eq(schema.leads.companyFit, "pending"),
+          sql`${schema.leads.dropReason} is null`,
+        ))
+        .orderBy(asc(schema.leads.sourceRow)).limit(batchSize);
+      if (!batch.length) break;
+
+      const decisions = await classifyCompanyBatch({
+        prompt: campaign.companyFitPrompt,
+        apiKey,
+        model,
+        baseUrl: process.env.LLM_BASE_URL ?? "https://api.openai.com/v1",
+        candidates: batch.map((lead) => ({
+          id: lead.id,
+          company: lead.company,
+          domain: lead.companyDomain,
+          facts: companyFacts(lead.rawData ?? {}),
+        })),
+      });
+      for (const decision of decisions) {
+        if (decision.decision === "fit") counts.companyFit += 1;
+        else counts.companyNoFit += 1;
+      }
+
+      await this.db.transaction(async (tx) => {
+        for (const decision of decisions) {
+          await tx.update(schema.leads).set({
+            companyFit: decision.decision,
+            companyFitReason: decision.reason,
+            processedAt: new Date(),
+          }).where(and(
+            eq(schema.leads.id, decision.id),
+            eq(schema.leads.companyFit, "pending"),
+          ));
+        }
+        const [fitTotals] = await tx.select({
+          fit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'fit')::int`,
+          noFit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'no_fit')::int`,
+        }).from(schema.leads).where(eq(schema.leads.campaignId, job.campaignId));
+        const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
+          .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+        const processed = counts.companyFit + counts.companyNoFit;
+        await tx.update(schema.processingJobs).set({
+          status: "running",
+          stage: "company_fit",
+          lastCompletedRow: processed,
+          counts,
+          updatedAt: new Date(),
+        }).where(eq(schema.processingJobs.id, job.id));
+        await tx.update(schema.campaigns).set({
+          status: "processing",
+          counts: { ...(currentCampaign?.counts ?? {}), companyFit: Number(fitTotals.fit), companyNoFit: Number(fitTotals.noFit) },
+          updatedAt: new Date(),
+        }).where(eq(schema.campaigns.id, job.campaignId));
+      });
+      if (this.stopped) return;
+    }
+
+    const [current] = await this.db.select({ status: schema.processingJobs.status })
+      .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
+    if (!current || current.status === "paused") return;
+    await this.db.transaction(async (tx) => {
+      await tx.update(schema.processingJobs).set({
+        status: "completed",
+        stage: "completed",
+        counts,
+        completedAt: new Date(),
+        updatedAt: new Date(),
+      }).where(eq(schema.processingJobs.id, job.id));
+      await tx.update(schema.campaigns).set({ status: "completed", updatedAt: new Date() })
+        .where(eq(schema.campaigns.id, job.campaignId));
+    });
   }
 }
