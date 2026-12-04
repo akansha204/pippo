@@ -31,6 +31,7 @@ export const jobStatus = pgEnum("job_status", [
 export const processingStage = pgEnum("processing_stage", [
   "import",
   "preprocessing",
+  "prompt_generation",
   "company_fit",
   "title_fit",
   "post_fit_checks",
