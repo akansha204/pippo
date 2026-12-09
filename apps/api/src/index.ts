@@ -1,5 +1,6 @@
 import { serve } from "@hono/node-server";
 import { timingSafeEqual } from "node:crypto";
+import { Readable } from "node:stream";
 import { config } from "dotenv";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -10,6 +11,7 @@ import { createDatabase } from "./db/index.js";
 import * as schema from "./db/schema.js";
 import { ImportWorker } from "./worker.js";
 import { generateQualificationPrompts } from "./prompts.js";
+import { readCsvHeaders } from "./empty-results.js";
 
 function countCsvRows(buffer: Buffer) {
   let lineBreaks = 0;
@@ -463,7 +465,20 @@ app.get("/api/campaigns/:id/qualified-leads.csv", async (c) => {
     if (batch.length < batchSize) break;
     offset += batch.length;
   }
-  const headers = [...new Set(rows.flatMap(({ rawData }) => Object.keys(rawData)))];
+  let headers = [...new Set(rows.flatMap(({ rawData }) => Object.keys(rawData)))];
+  if (!headers.length) {
+    // Import retains all original columns in rawData, even on rejected leads.
+    const [imported] = await db.select({ rawData: schema.leads.rawData }).from(schema.leads)
+      .where(eq(schema.leads.campaignId, campaignId)).orderBy(schema.leads.sourceRow).limit(1);
+    headers = Object.keys(imported?.rawData ?? {});
+    if (!headers.length) {
+      // A file containing only malformed records may have no saved lead rows.
+      const [source] = await db.select({ csvData: schema.campaignImports.csvData }).from(schema.campaignImports)
+        .where(eq(schema.campaignImports.campaignId, campaignId)).limit(1);
+      if (source?.csvData) headers = await readCsvHeaders(Readable.from([source.csvData]));
+    }
+    if (!headers.length) return c.json({ error: "The source CSV headers are unavailable." }, 409);
+  }
   const escapeCell = (value: unknown) => {
     let text = value === null || value === undefined ? "" : typeof value === "object" ? JSON.stringify(value) : String(value);
     if (/^[\s]*[=+@\-\t\r]/.test(text)) text = `'${text}`;

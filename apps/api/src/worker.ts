@@ -4,6 +4,7 @@ import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./db/schema.js";
 import { generateQualificationPrompts } from "./prompts.js";
+import { emptyResultCounts } from "./empty-results.js";
 import { classifyCompanyBatch, companyFacts } from "./company-fit.js";
 import { classifyTitleBatch } from "./title-fit.js";
 import type { FitDecision } from "./fit-results.js";
@@ -404,29 +405,31 @@ export class ImportWorker {
       if (this.stopped) return;
     }
 
+    if (this.stopped) return;
     const [current] = await this.db.select({ status: schema.processingJobs.status })
       .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
     if (!current || current.status !== "running") return;
     await this.db.transaction(async (tx) => {
       const [activeJob] = await tx.select({ status: schema.processingJobs.status, counts: schema.processingJobs.counts })
         .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
-      if (!activeJob || activeJob.status !== "running") return;
+      if (this.stopped || !activeJob || activeJob.status !== "running") return;
       const [fitTotals] = await tx.select({
         fit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'fit')::int`,
         noFit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'no_fit')::int`,
       }).from(schema.leads).where(eq(schema.leads.campaignId, job.campaignId));
+      const emptyCounts = emptyResultCounts("company_fit", Number(fitTotals.fit));
       const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
         .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
       await tx.update(schema.processingJobs).set({
         status: "completed",
         stage: "completed",
-        counts: activeJob.counts,
+        counts: { ...activeJob.counts, ...emptyCounts },
         completedAt: new Date(),
         updatedAt: new Date(),
       }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
       await tx.update(schema.campaigns).set({
         status: "completed",
-        counts: { ...(currentCampaign?.counts ?? {}), companyFit: Number(fitTotals.fit), companyNoFit: Number(fitTotals.noFit) },
+        counts: { ...(currentCampaign?.counts ?? {}), companyFit: Number(fitTotals.fit), companyNoFit: Number(fitTotals.noFit), ...emptyCounts },
         updatedAt: new Date(),
       })
         .where(eq(schema.campaigns.id, job.campaignId));
@@ -473,13 +476,14 @@ export class ImportWorker {
       if (this.stopped) return;
     }
 
+    if (this.stopped) return;
     const [current] = await this.db.select({ status: schema.processingJobs.status })
       .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
     if (!current || current.status !== "running") return;
     await this.db.transaction(async (tx) => {
       const [activeJob] = await tx.select({ status: schema.processingJobs.status, counts: schema.processingJobs.counts })
         .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
-      if (!activeJob || activeJob.status !== "running") return;
+      if (this.stopped || !activeJob || activeJob.status !== "running") return;
       const [totals] = await tx.select({
         fit: sql<number>`count(*) filter (where ${schema.leads.titleFit} = 'fit')::int`,
         noFit: sql<number>`count(*) filter (where ${schema.leads.titleFit} = 'no_fit')::int`,
@@ -487,18 +491,19 @@ export class ImportWorker {
         eq(schema.leads.campaignId, job.campaignId),
         eq(schema.leads.companyFit, "fit"),
       ));
+      const emptyCounts = emptyResultCounts("title_fit", Number(totals.fit));
       const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
         .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
       await tx.update(schema.processingJobs).set({
         status: "completed",
         stage: "completed",
-        counts: activeJob.counts,
+        counts: { ...activeJob.counts, ...emptyCounts },
         completedAt: new Date(),
         updatedAt: new Date(),
       }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
       await tx.update(schema.campaigns).set({
         status: "completed",
-        counts: { ...(currentCampaign?.counts ?? {}), titleFit: Number(totals.fit), titleNoFit: Number(totals.noFit) },
+        counts: { ...(currentCampaign?.counts ?? {}), titleFit: Number(totals.fit), titleNoFit: Number(totals.noFit), ...emptyCounts },
         updatedAt: new Date(),
       })
         .where(eq(schema.campaigns.id, job.campaignId));
