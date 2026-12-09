@@ -1,7 +1,7 @@
 import { serve } from "@hono/node-server";
 import { timingSafeEqual } from "node:crypto";
 import { config } from "dotenv";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { bodyLimit } from "hono/body-limit";
@@ -144,8 +144,15 @@ app.get("/api/campaigns/:id/leads", async (c) => {
   const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
   const companyFit = c.req.query("companyFit");
   const titleFit = c.req.query("titleFit");
+  const readyForOutreach = c.req.query("readyForOutreach") === "true";
   const where = and(
     eq(schema.leads.campaignId, campaignId),
+    ...(readyForOutreach ? [
+      eq(schema.leads.companyFit, "fit" as const),
+      eq(schema.leads.titleFit, "fit" as const),
+      eq(schema.leads.postFitChecked, true),
+      isNull(schema.leads.dropReason),
+    ] : []),
     ...(companyFit && ["fit", "no_fit", "pending", "dropped"].includes(companyFit) ? [eq(schema.leads.companyFit, companyFit as "fit" | "no_fit" | "pending" | "dropped")] : []),
     ...(titleFit && ["fit", "no_fit", "pending", "dropped"].includes(titleFit) ? [eq(schema.leads.titleFit, titleFit as "fit" | "no_fit" | "pending" | "dropped")] : []),
   );
@@ -160,7 +167,9 @@ app.get("/api/campaigns/:id/leads", async (c) => {
     company: schema.leads.company,
     companyDomain: schema.leads.companyDomain,
     companyFit: schema.leads.companyFit,
+    companyFitReason: schema.leads.companyFitReason,
     titleFit: schema.leads.titleFit,
+    titleFitReason: schema.leads.titleFitReason,
     dropReason: schema.leads.dropReason,
   }).from(schema.leads).where(where).orderBy(schema.leads.sourceRow).limit(limit).offset(offset);
   return c.json({ leads, total: Number(total.count), limit, offset });
