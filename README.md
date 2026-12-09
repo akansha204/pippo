@@ -2,6 +2,8 @@
 
 Pippo is a lead qualification app built with a Next.js dashboard, a separate Node.js/Hono API, and Neon PostgreSQL. The API accepts CSV and ICP PDF uploads, stores campaigns and lead data in Postgres, and queues processing jobs for a background worker. The dashboard shows campaign progress and results, and lets users review prompts and export qualified leads.
 
+The public home page introduces the project. Open the campaign workspace at `/app`.
+
 ## Architecture
 
 ```mermaid
