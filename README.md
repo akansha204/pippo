@@ -1,6 +1,6 @@
 # Pippo
 
-Pippo is a lead qualification app built with a Next.js dashboard, a separate Node.js/Hono API, and Neon PostgreSQL. The API accepts CSV and ICP PDF uploads, stores campaigns and lead data in Postgres, and queues processing jobs for a background worker. The dashboard shows campaign progress and results, and lets users review prompts and export qualified leads.
+Pippo is a lead qualification app built with a Next.js dashboard, a separate Node.js/Hono API, Neon PostgreSQL, and S3-compatible object storage for source CSVs. Postgres stores campaigns, lead data, and job progress; the worker streams CSVs from object storage and processes rows in batches. The dashboard shows campaign progress and results, and lets users review prompts and export qualified leads.
 
 The public home page introduces the project. Open the campaign workspace at `/app`.
 
@@ -14,12 +14,14 @@ flowchart LR
     P --> A
     A --> D[(Neon PostgreSQL)]
     A --> Q[Background processing worker]
+    W -->|Pre-signed CSV upload| O[(S3-compatible object storage)]
+    Q -->|Stream source CSV| O
     Q --> D
     Q --> L[LLM provider for fit scoring]
     W -->|Paginated results and CSV download| A
 ```
 
-The API and worker run in the Node.js service. The worker processes imports and post-fit checks in database batches, and sends fit-scoring requests in small batches. It saves progress and results in Postgres so jobs can pause, resume, and recover after an API restart. The app accepts CSV files up to 25 MB and ICP PDFs up to 5 MB; CSV rows are streamed through the parser instead of loading the full dataset into web requests.
+The API and worker run in the Node.js service. New CSVs upload directly to private object storage; the API validates them as streams, and the worker parses them incrementally. Imports and post-fit checks use bounded database batches, and fit scoring sends small batches to the LLM provider. Duplicate-email checks query persisted rows for each current batch instead of keeping every email in a process-wide set. Qualified CSV exports are also streamed from paged database reads. Progress and results remain in Postgres so jobs can pause, resume, and recover after an API restart. Older campaigns continue reading their source CSV from the legacy Postgres bytea column. `WORKER_CONCURRENCY` controls concurrent campaign jobs per API process, defaults to `1`, and is capped at `5`; increase it only after checking measured memory and the LLM provider's rate limits. This runs separate campaigns concurrently; one campaign is still processed in sequence. The app accepts CSV files up to 25 MB and ICP PDFs up to 5 MB.
 
 ## Run locally
 
@@ -32,7 +34,7 @@ Requirements: Node.js 20+, pnpm 11.25.0, and a Neon PostgreSQL project.
    cp .env.example .env
    ```
 
-2. Fill in `.env` with Neon `DATABASE_URL` and `DATABASE_URL_UNPOOLED`, an LLM API key/model, and a long random `COMPANY_FIT_ACTION_TOKEN`. Keep `.env` local and never commit it.
+2. Fill in `.env` with Neon `DATABASE_URL` and `DATABASE_URL_UNPOOLED`, an LLM API key/model, and a long random `COMPANY_FIT_ACTION_TOKEN`. Configure an S3-compatible bucket for CSV uploads with `OBJECT_STORAGE_BUCKET`, `OBJECT_STORAGE_REGION`, and storage credentials (or the deployment's IAM role). For Cloudflare R2, set `OBJECT_STORAGE_ENDPOINT` to the account endpoint and `OBJECT_STORAGE_REGION=auto`. Configure bucket CORS to allow `PUT` from `WEB_ORIGIN`; expire objects under `staging/csv/` after one day. Keep `.env` local and never commit it.
 3. Apply database migrations and start both apps:
 
    ```bash

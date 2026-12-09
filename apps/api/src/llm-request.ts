@@ -2,6 +2,27 @@ const MAX_ATTEMPTS = 5;
 const MAX_RETRY_WAIT_MS = 120_000;
 const MAX_TOTAL_RETRY_WAIT_MS = 180_000;
 
+export class ProviderAuthenticationError extends Error {
+  constructor(label: string, status: number) {
+    super(`${label}: the model provider rejected authentication or access (HTTP ${status}). Ask the application owner to check the server's LLM API key, provider URL, and model permissions, then retry this stage. Saved decisions are retained.`);
+    this.name = "ProviderAuthenticationError";
+  }
+}
+
+export class ProviderRateLimitError extends Error {
+  readonly retryAt: number | null;
+
+  constructor(label: string, waitMs: number | null) {
+    const retryAt = waitMs !== null && Number.isFinite(waitMs) && waitMs >= 0
+      && waitMs <= 365 * 24 * 60 * 60 * 1000 ? Date.now() + waitMs : null;
+    super(`${label}: the model provider's request or token limit was reached (HTTP 429). ${retryAt !== null
+      ? `Processing will retry automatically at ${new Date(retryAt).toISOString()}.`
+      : "The provider did not supply a usable reset time. Check the provider's quota, then retry after the limit resets."} Saved decisions are retained.`);
+    this.name = "ProviderRateLimitError";
+    this.retryAt = retryAt;
+  }
+}
+
 function durationMs(value: string | null): number | null {
   if (!value) return null;
   const trimmed = value.trim();
@@ -97,7 +118,26 @@ export async function requestLlmCompletion(args: {
     }
     if (response.ok) return response;
 
-    const retryable = response.status === 429 || response.status >= 500;
+    if (response.status === 401 || response.status === 403) {
+      const status = response.status;
+      await discardResponse(response);
+      throw new ProviderAuthenticationError(args.label, status);
+    }
+
+    if (response.status === 429) {
+      const providerWait = waitForRateLimit(response);
+      const backoff = Math.min(1_000 * 2 ** (attempt - 1), 16_000);
+      const wait = Math.ceil(Math.max(backoff, providerWait ?? 0));
+      await discardResponse(response);
+      if (attempt === MAX_ATTEMPTS || wait > MAX_RETRY_WAIT_MS || totalWait + wait > MAX_TOTAL_RETRY_WAIT_MS) {
+        throw new ProviderRateLimitError(args.label, providerWait);
+      }
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      totalWait += wait;
+      continue;
+    }
+
+    const retryable = response.status >= 500;
     const diagnostics = providerDiagnostics(response);
     const errorPrefix = `${args.label} model request failed with status ${response.status}${diagnostics}`;
     if (!retryable || attempt === MAX_ATTEMPTS) {
@@ -106,7 +146,7 @@ export async function requestLlmCompletion(args: {
     }
 
     const backoff = Math.min(1_000 * 2 ** (attempt - 1), 16_000);
-    const providerWait = response.status === 429 ? waitForRateLimit(response) : retryAfterMs(response.headers.get("retry-after"));
+    const providerWait = retryAfterMs(response.headers.get("retry-after"));
     const wait = Math.ceil(Math.max(backoff, providerWait ?? 0));
     if (wait > MAX_RETRY_WAIT_MS || totalWait + wait > MAX_TOTAL_RETRY_WAIT_MS) {
       await discardResponse(response);

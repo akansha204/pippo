@@ -105,6 +105,9 @@ function campaignProgress(job: Job | null | undefined) {
 
 function jobActivity(job: Job | null | undefined, now: number) {
   if (!job) return "No processing job has started yet.";
+  if (job.status === "queued" && job.counts?.providerRetryAtMs) {
+    return `Waiting for provider quota · automatic retry ${new Date(job.counts.providerRetryAtMs).toLocaleString()}.`;
+  }
   if (job.status === "queued") return "Queued · waiting for a worker to start this stage.";
   if (job.status === "paused") return "Paused · progress is saved and ready to resume.";
   if (job.status === "completed") return "This stage is complete.";
@@ -119,9 +122,12 @@ function jobActivity(job: Job | null | undefined, now: number) {
 
 function nextAction(job: Job | null | undefined) {
   if (!job) return "Create a campaign and upload a lead CSV and ICP PDF to begin.";
+  if (job.status === "queued" && job.counts?.providerRetryAtMs) return "No action needed. Progress is saved; Pippo will continue automatically when the provider's limit resets.";
   if (job.status === "queued" || job.status === "running") return "Pippo is working in the background. You can leave this page and return later.";
   if (job.status === "paused") return "Resume the job when you are ready to continue.";
   if (job.status === "failed") {
+    if (/HTTP (401|403)|status (401|403)\b/.test(job.errorMessage ?? "")) return "Ask the application owner to correct the model provider credentials or permissions before retrying. Repeated retries will not repair authentication. Saved decisions are kept.";
+    if (/HTTP 429|status 429\b/.test(job.errorMessage ?? "")) return "Check the provider's quota and reset time before retrying. Saved decisions are kept.";
     if (job.stage === "company_fit") return "Review the error, then run Company fit again below. Saved decisions are kept; the retry picks up pending leads.";
     if (job.stage === "title_fit") return "Review the error, then run Title fit again below. Saved decisions are kept; the retry picks up pending leads.";
     if (job.stage === "post_fit_checks") return "Review the error, then restart the final checks below. Previously saved lead decisions remain available.";
@@ -288,20 +294,47 @@ export default function Home() {
       return;
     }
     setSubmitting(true);
-    const form = new FormData();
-    form.set("name", name);
-    form.set("csv", csv);
-    form.set("icp", icp);
+    let uploadedCsvKey = "";
     try {
+      const uploadResponse = await fetch(`${apiUrl}/api/uploads/csv`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileName: csv.name, fileSize: csv.size }),
+      });
+      const upload = await uploadResponse.json() as { url?: string; objectKey?: string; error?: string };
+      if (!uploadResponse.ok || !upload.url || !upload.objectKey) throw new Error(upload.error ?? "Could not prepare the CSV upload.");
+      uploadedCsvKey = upload.objectKey;
+
+      const fileResponse = await fetch(upload.url, {
+        method: "PUT",
+        headers: { "Content-Type": "text/csv" },
+        body: csv,
+      });
+      if (!fileResponse.ok) throw new Error("CSV upload failed. Please try again.");
+
+      const form = new FormData();
+      form.set("name", name);
+      form.set("csvKey", upload.objectKey);
+      form.set("csvFileName", csv.name);
+      form.set("csvFileSize", String(csv.size));
+      form.set("icp", icp);
       const response = await fetch(`${apiUrl}/api/campaigns`, { method: "POST", body: form });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? "Campaign could not be created.");
+      uploadedCsvKey = "";
       setShowCreate(false);
       setName("");
       setCsv(null);
       setIcp(null);
       await loadCampaigns();
     } catch (error) {
+      if (uploadedCsvKey) {
+        await fetch(`${apiUrl}/api/uploads/csv`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ objectKey: uploadedCsvKey }),
+        }).catch(() => undefined);
+      }
       setFormError(error instanceof Error ? error.message : "Campaign could not be created.");
     } finally {
       setSubmitting(false);
@@ -556,7 +589,8 @@ export default function Home() {
             <p className="mt-2 text-xs leading-5 text-rose-800">{nextAction(selected.job)}</p>
           </div>}
           {selected.job?.status !== "failed" && <div className="mt-4 rounded-lg bg-slate-50 px-4 py-3">
-            <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Next step</p>
+            <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">{selected.job?.status === "queued" && selected.job.counts?.providerRetryAtMs ? "Waiting for provider quota" : "Next step"}</p>
+            {selected.job?.status === "queued" && selected.job.counts?.providerRetryAtMs && <p className="mt-1 text-sm leading-5 text-amber-800">{selected.job.errorMessage}</p>}
             <p className="mt-1 text-sm leading-5 text-slate-700">{nextAction(selected.job)}</p>
           </div>}
           {postFitComplete && <div className="mt-4 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4">

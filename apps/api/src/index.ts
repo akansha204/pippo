@@ -1,17 +1,19 @@
 import { serve } from "@hono/node-server";
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 import { config } from "dotenv";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { bodyLimit } from "hono/body-limit";
 import { PDFParse } from "pdf-parse";
+import { Parser } from "csv-parse";
 import { createDatabase } from "./db/index.js";
 import * as schema from "./db/schema.js";
 import { ImportWorker } from "./worker.js";
 import { generateQualificationPrompts } from "./prompts.js";
 import { readCsvHeaders } from "./empty-results.js";
+import { createCsvUploadUrl, deleteCsvObject, getCsvObjectSize, isCsvObjectKey, openCsvObject, promoteCsvObject } from "./storage.js";
 
 function countCsvRows(buffer: Buffer) {
   let lineBreaks = 0;
@@ -20,6 +22,19 @@ function countCsvRows(buffer: Buffer) {
     if (byte === 10 || (byte === 13 && buffer[index + 1] !== 10)) lineBreaks += 1;
   }
   return Math.max(0, lineBreaks - (buffer.length && buffer.at(-1) !== 10 && buffer.at(-1) !== 13 ? 0 : 1));
+}
+
+async function countCsvRecords(stream: Readable) {
+  const parser = stream.pipe(new Parser({ bom: true, skip_empty_lines: true, skip_records_with_error: true }));
+  let records = 0;
+  try {
+    for await (const _record of parser) records += 1;
+  } finally {
+    parser.destroy();
+    stream.destroy();
+  }
+  if (records < 2) throw new Error("The CSV needs a header row and at least one lead row.");
+  return records - 1;
 }
 
 config({ path: "../../.env" });
@@ -36,7 +51,7 @@ const worker = new ImportWorker(db);
 
 app.use("/api/*", cors({
   origin: process.env.WEB_ORIGIN ?? "http://localhost:3000",
-  allowMethods: ["GET", "POST", "PATCH", "OPTIONS"],
+  allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
   allowHeaders: ["Content-Type", "Authorization"],
 }));
 app.use("/api/campaigns", bodyLimit({ maxSize: 32 * 1024 * 1024 }));
@@ -54,6 +69,33 @@ app.get("/health/database", async (c) => {
   }
 });
 
+app.post("/api/uploads/csv", async (c) => {
+  const body = await c.req.json<{ fileName?: unknown; fileSize?: unknown }>();
+  const fileName = typeof body.fileName === "string" ? body.fileName : "";
+  const fileSize = Number(body.fileSize);
+  if (!fileName.toLowerCase().endsWith(".csv")) return c.json({ error: "Lead list must be a .csv file." }, 400);
+  if (!Number.isInteger(fileSize) || fileSize < 1 || fileSize > 25 * 1024 * 1024) {
+    return c.json({ error: "CSV must be between 1 byte and 25 MB." }, 413);
+  }
+  try {
+    return c.json(await createCsvUploadUrl(fileSize), 201);
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : "Could not prepare CSV upload." }, 503);
+  }
+});
+
+app.delete("/api/uploads/csv", async (c) => {
+  const body = await c.req.json<{ objectKey?: unknown }>();
+  const objectKey = typeof body.objectKey === "string" ? body.objectKey : "";
+  if (!isCsvObjectKey(objectKey)) return c.json({ error: "CSV upload key is invalid." }, 400);
+  try {
+    await deleteCsvObject(objectKey);
+    return c.body(null, 204);
+  } catch {
+    return c.json({ error: "Could not remove the incomplete CSV upload." }, 503);
+  }
+});
+
 app.get("/api/campaigns", async (c) => {
   const rows = await db.select().from(schema.campaigns).orderBy(desc(schema.campaigns.createdAt));
   const jobs = rows.length
@@ -68,16 +110,42 @@ app.post("/api/campaigns", async (c) => {
   const form = await c.req.formData();
   const name = String(form.get("name") ?? "").trim();
   const csv = form.get("csv");
+  const csvKeyValue = form.get("csvKey");
+  const csvObjectKey = typeof csvKeyValue === "string" ? csvKeyValue : "";
+  const csvFileName = csvObjectKey ? String(form.get("csvFileName") ?? "") : csv instanceof File ? csv.name : "";
+  const declaredCsvSize = Number(form.get("csvFileSize"));
   const icp = form.get("icp");
   if (!name || name.length > 120) return c.json({ error: "Campaign name is required (maximum 120 characters)." }, 400);
-  if (!(csv instanceof File) || !(icp instanceof File)) return c.json({ error: "Upload both a CSV lead list and an ICP PDF." }, 400);
-  if (!csv.name.toLowerCase().endsWith(".csv") || !icp.name.toLowerCase().endsWith(".pdf")) {
+  if ((!(csv instanceof File) && !csvObjectKey) || !(icp instanceof File)) return c.json({ error: "Upload both a CSV lead list and an ICP PDF." }, 400);
+  if (!csvFileName.toLowerCase().endsWith(".csv") || !icp.name.toLowerCase().endsWith(".pdf")) {
     return c.json({ error: "Lead list must be a .csv file and ICP must be a .pdf file." }, 400);
   }
-  if (csv.size < 1 || csv.size > 25 * 1024 * 1024 || icp.size < 1 || icp.size > 5 * 1024 * 1024) {
+  if (icp.size < 1 || icp.size > 5 * 1024 * 1024) {
     return c.json({ error: "CSV must be under 25 MB and ICP PDF under 5 MB." }, 413);
   }
-  const csvData = Buffer.from(await csv.arrayBuffer());
+  let csvData: Buffer | null = null;
+  let csvTotalRows: number;
+  if (csvObjectKey) {
+    if (!isCsvObjectKey(csvObjectKey) || !Number.isInteger(declaredCsvSize) || declaredCsvSize < 1 || declaredCsvSize > 25 * 1024 * 1024) {
+      return c.json({ error: "CSV upload details are invalid. Please upload the lead list again." }, 400);
+    }
+    try {
+      const actualSize = await getCsvObjectSize(csvObjectKey);
+      if (actualSize !== declaredCsvSize) return c.json({ error: "Uploaded CSV size did not match. Please try again." }, 400);
+      csvTotalRows = await countCsvRecords(await openCsvObject(csvObjectKey));
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : "Could not validate the uploaded CSV." }, 400);
+    }
+  } else {
+    if (!(csv instanceof File) || csv.size < 1 || csv.size > 25 * 1024 * 1024) {
+      return c.json({ error: "CSV must be under 25 MB and ICP PDF under 5 MB." }, 413);
+    }
+    csvData = Buffer.from(await csv.arrayBuffer());
+    if (csvData.toString("utf8", 0, Math.min(csvData.length, 4096)).split(/[\r\n]+/).filter(Boolean).length < 2) {
+      return c.json({ error: "The CSV needs a header row and at least one lead row." }, 400);
+    }
+    csvTotalRows = countCsvRows(csvData);
+  }
   const pdfData = new Uint8Array(await icp.arrayBuffer());
   let icpText: string;
   const pdf = new PDFParse({ data: pdfData });
@@ -90,33 +158,49 @@ app.post("/api/campaigns", async (c) => {
     await pdf.destroy();
   }
   if (!icpText) return c.json({ error: "The ICP PDF does not contain readable text." }, 400);
-  if (csvData.toString("utf8", 0, Math.min(csvData.length, 4096)).split(/[\r\n]+/).filter(Boolean).length < 2) {
-    return c.json({ error: "The CSV needs a header row and at least one lead row." }, 400);
+  const newCampaignId = randomUUID();
+  let storedCsvObjectKey: string | null = null;
+  if (csvObjectKey) {
+    try {
+      storedCsvObjectKey = await promoteCsvObject(csvObjectKey, newCampaignId);
+    } catch (error) {
+      await deleteCsvObject(csvObjectKey).catch(() => undefined);
+      return c.json({ error: error instanceof Error ? error.message : "Could not save the uploaded CSV." }, 503);
+    }
   }
-
-  const created = await db.transaction(async (tx) => {
-    const [campaign] = await tx.insert(schema.campaigns).values({
-      name,
-      status: "queued",
-      icpFileName: icp.name,
-      icpText,
-      counts: {},
-    }).returning();
-    await tx.insert(schema.campaignImports).values({
-      campaignId: campaign.id,
-      csvFileName: csv.name,
-      csvData,
+  let created: { campaign: typeof schema.campaigns.$inferSelect; job: typeof schema.processingJobs.$inferSelect };
+  try {
+    created = await db.transaction(async (tx) => {
+      const [campaign] = await tx.insert(schema.campaigns).values({
+        id: newCampaignId,
+        name,
+        status: "queued",
+        icpFileName: icp.name,
+        icpText,
+        counts: {},
+      }).returning();
+      await tx.insert(schema.campaignImports).values({
+        campaignId: campaign.id,
+        csvFileName,
+        csvData,
+        csvObjectKey: storedCsvObjectKey,
+      });
+      const [job] = await tx.insert(schema.processingJobs).values({
+        campaignId: campaign.id,
+        status: "queued",
+        stage: "import",
+        batchSize: 500,
+        totalRows: csvTotalRows,
+        counts: {},
+      }).returning();
+      return { campaign, job };
     });
-    const [job] = await tx.insert(schema.processingJobs).values({
-      campaignId: campaign.id,
-      status: "queued",
-      stage: "import",
-      batchSize: 500,
-      totalRows: countCsvRows(csvData),
-      counts: {},
-    }).returning();
-    return { campaign, job };
-  });
+  } catch (error) {
+    if (storedCsvObjectKey) await deleteCsvObject(storedCsvObjectKey).catch(() => undefined);
+    if (csvObjectKey) await deleteCsvObject(csvObjectKey).catch(() => undefined);
+    throw error;
+  }
+  if (csvObjectKey) await deleteCsvObject(csvObjectKey).catch(() => undefined);
   return c.json(created, 202);
 });
 
@@ -178,11 +262,19 @@ app.get("/api/campaigns/:id/leads", async (c) => {
 });
 
 app.get("/api/campaigns/:id/files/csv", async (c) => {
-  const [file] = await db.select({ csvFileName: schema.campaignImports.csvFileName, csvData: schema.campaignImports.csvData })
+  const [file] = await db.select({
+    csvFileName: schema.campaignImports.csvFileName,
+    csvData: schema.campaignImports.csvData,
+    csvObjectKey: schema.campaignImports.csvObjectKey,
+  })
     .from(schema.campaignImports).where(eq(schema.campaignImports.campaignId, c.req.param("id"))).limit(1);
   if (!file) return c.json({ error: "Campaign or source CSV not found." }, 404);
   const safeName = file.csvFileName.replace(/[\r\n"\\]/g, "_");
-  return c.body(new Uint8Array(file.csvData), 200, {
+  const body = file.csvObjectKey
+    ? Readable.toWeb(await openCsvObject(file.csvObjectKey))
+    : file.csvData ? new Uint8Array(file.csvData) : null;
+  if (!body) return c.json({ error: "Campaign or source CSV not found." }, 404);
+  return c.body(body, 200, {
     "Content-Type": "text/csv; charset=utf-8",
     "Content-Disposition": `attachment; filename="${safeName}"`,
     "Cache-Control": "no-store",
@@ -450,32 +542,28 @@ app.get("/api/campaigns/:id/qualified-leads.csv", async (c) => {
   if (!postFitJob) {
     return c.json({ error: "The final list is available after post-fit checks complete." }, 409);
   }
-  const rows: Array<{ rawData: Record<string, unknown> }> = [];
-  let offset = 0;
-  const batchSize = 500;
-  while (true) {
-    const batch = await db.select({ rawData: schema.leads.rawData }).from(schema.leads).where(and(
-      eq(schema.leads.campaignId, campaignId),
-      eq(schema.leads.companyFit, "fit"),
-      eq(schema.leads.titleFit, "fit"),
-      eq(schema.leads.postFitChecked, true),
-      sql`${schema.leads.dropReason} is null`,
-    )).orderBy(schema.leads.sourceRow).limit(batchSize).offset(offset);
-    rows.push(...batch);
-    if (batch.length < batchSize) break;
-    offset += batch.length;
-  }
-  let headers = [...new Set(rows.flatMap(({ rawData }) => Object.keys(rawData)))];
+  const qualifiedWhere = and(
+    eq(schema.leads.campaignId, campaignId),
+    eq(schema.leads.companyFit, "fit"),
+    eq(schema.leads.titleFit, "fit"),
+    eq(schema.leads.postFitChecked, true),
+    sql`${schema.leads.dropReason} is null`,
+  );
+  const headerRows = await db.selectDistinct({
+    header: sql<string>`jsonb_object_keys(${schema.leads.rawData})`,
+  }).from(schema.leads).where(qualifiedWhere);
+  let headers = headerRows.map(({ header }) => header);
   if (!headers.length) {
     // Import retains all original columns in rawData, even on rejected leads.
     const [imported] = await db.select({ rawData: schema.leads.rawData }).from(schema.leads)
-      .where(eq(schema.leads.campaignId, campaignId)).orderBy(schema.leads.sourceRow).limit(1);
+      .where(eq(schema.leads.campaignId, campaignId)).orderBy(asc(schema.leads.sourceRow)).limit(1);
     headers = Object.keys(imported?.rawData ?? {});
     if (!headers.length) {
       // A file containing only malformed records may have no saved lead rows.
-      const [source] = await db.select({ csvData: schema.campaignImports.csvData }).from(schema.campaignImports)
+      const [source] = await db.select().from(schema.campaignImports)
         .where(eq(schema.campaignImports.campaignId, campaignId)).limit(1);
-      if (source?.csvData) headers = await readCsvHeaders(Readable.from([source.csvData]));
+      if (source?.csvObjectKey) headers = await readCsvHeaders(await openCsvObject(source.csvObjectKey));
+      else if (source?.csvData) headers = await readCsvHeaders(Readable.from([source.csvData]));
     }
     if (!headers.length) return c.json({ error: "The source CSV headers are unavailable." }, 409);
   }
@@ -484,8 +572,22 @@ app.get("/api/campaigns/:id/qualified-leads.csv", async (c) => {
     if (/^[\s]*[=+@\-\t\r]/.test(text)) text = `'${text}`;
     return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
   };
-  const csv = [headers.map(escapeCell).join(","), ...rows.map(({ rawData }) => headers.map((header) => escapeCell(rawData[header])).join(","))].join("\r\n");
-  return c.body(csv, 200, {
+  async function* csvRows() {
+    yield `${headers.map(escapeCell).join(",")}\r\n`;
+    let lastSourceRow = 0;
+    while (true) {
+      const batch = await db.select({ sourceRow: schema.leads.sourceRow, rawData: schema.leads.rawData }).from(schema.leads)
+        .where(and(qualifiedWhere, gt(schema.leads.sourceRow, lastSourceRow)))
+        .orderBy(asc(schema.leads.sourceRow)).limit(500);
+      if (!batch.length) break;
+      for (const { sourceRow, rawData } of batch) {
+        yield `${headers.map((header) => escapeCell(rawData[header])).join(",")}\r\n`;
+        lastSourceRow = sourceRow;
+      }
+      if (batch.length < 500) break;
+    }
+  }
+  return c.body(Readable.toWeb(Readable.from(csvRows())), 200, {
     "Content-Type": "text/csv; charset=utf-8",
     "Content-Disposition": `attachment; filename="pippo-campaign-${campaignId}-qualified.csv"`,
     "Cache-Control": "no-store",

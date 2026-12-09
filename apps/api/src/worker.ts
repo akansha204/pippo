@@ -1,13 +1,15 @@
 import { Readable } from "node:stream";
 import { Parser } from "csv-parse";
-import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, lt, notInArray, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./db/schema.js";
 import { generateQualificationPrompts } from "./prompts.js";
-import { emptyResultCounts } from "./empty-results.js";
 import { classifyCompanyBatch, companyFacts } from "./company-fit.js";
 import { classifyTitleBatch } from "./title-fit.js";
+import { providerRetryDue, providerRetryState } from "./provider-retry.js";
 import type { FitDecision } from "./fit-results.js";
+import { openCsvObject } from "./storage.js";
+import { emptyResultCounts } from "./empty-results.js";
 import {
   cleanPostFitNameFields,
   emailDomainMatchesCompany,
@@ -34,6 +36,19 @@ const emptyCounts = (): Counts => ({
   duplicateEmailDropped: 0,
   remainingAfterPreprocessing: 0,
 });
+
+function logMemory(campaignId: string, stage: string) {
+  const memory = process.memoryUsage();
+  const toMiB = (bytes: number) => Math.round((bytes / 1024 / 1024) * 10) / 10;
+  console.info(JSON.stringify({
+    event: "worker_memory",
+    campaignId,
+    stage,
+    rssMiB: toMiB(memory.rss),
+    heapUsedMiB: toMiB(memory.heapUsed),
+    externalMiB: toMiB(memory.external),
+  }));
+}
 
 const normalizeKey = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
 const firstValue = (entries: Map<string, string>, candidates: string[]) => {
@@ -75,14 +90,17 @@ function mapLead(row: Record<string, string>) {
 
 export class ImportWorker {
   private timer: NodeJS.Timeout | undefined;
-  private active = false;
+  private pumping = false;
+  private readonly activeJobIds = new Set<string>();
+  private readonly maxConcurrentJobs = Math.min(5, Math.max(1, Number.parseInt(process.env.WORKER_CONCURRENCY ?? "1", 10) || 1));
+  private lastRecoveryCheck = 0;
   private stopped = false;
 
   constructor(private readonly db: Db) {}
 
   start() {
     this.stopped = false;
-    void this.recoverInterruptedJobs();
+    void this.pump();
     this.timer = setInterval(() => void this.pump(), 1_000);
     this.timer.unref();
   }
@@ -92,38 +110,64 @@ export class ImportWorker {
     if (this.timer) clearInterval(this.timer);
   }
 
-  private async recoverInterruptedJobs() {
-    await this.db.update(schema.processingJobs)
-      .set({ status: "queued", updatedAt: new Date() })
-      .where(eq(schema.processingJobs.status, "running"));
-    await this.pump();
+  private async pump() {
+    if (this.pumping || this.stopped) return;
+    this.pumping = true;
+    try {
+      if (Date.now() - this.lastRecoveryCheck >= 60_000) {
+        this.lastRecoveryCheck = Date.now();
+        const staleBefore = new Date(Date.now() - 30 * 60 * 1000);
+        await this.db.update(schema.processingJobs)
+          .set({ status: "queued", updatedAt: new Date() })
+          .where(and(
+            eq(schema.processingJobs.status, "running"),
+            lt(schema.processingJobs.updatedAt, staleBefore),
+          ));
+      }
+      while (!this.stopped && this.activeJobIds.size < this.maxConcurrentJobs) {
+        const activeIds = [...this.activeJobIds];
+        const [job] = await this.db.select().from(schema.processingJobs)
+          .where(and(
+            eq(schema.processingJobs.status, "queued"),
+            providerRetryDue(schema.processingJobs.counts),
+            ...(activeIds.length ? [notInArray(schema.processingJobs.id, activeIds)] : []),
+          ))
+          .orderBy(asc(schema.processingJobs.createdAt)).limit(1);
+        if (!job) break;
+        this.activeJobIds.add(job.id);
+        void this.execute(job).catch((error: unknown) => {
+          console.error(`Worker could not complete job ${job.id}:`, error);
+        }).finally(() => {
+          this.activeJobIds.delete(job.id);
+          void this.pump();
+        });
+      }
+    } finally {
+      this.pumping = false;
+    }
   }
 
-  private async pump() {
-    if (this.active || this.stopped) return;
-    const [job] = await this.db.select().from(schema.processingJobs)
-      .where(eq(schema.processingJobs.status, "queued"))
-      .orderBy(asc(schema.processingJobs.createdAt)).limit(1);
-    if (!job) return;
-    this.active = true;
+  private async execute(job: typeof schema.processingJobs.$inferSelect) {
     try {
       await this.run(job.id);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Import failed";
       const failed = await this.db.transaction(async (tx) => {
+        const [current] = await tx.select({ counts: schema.processingJobs.counts, status: schema.processingJobs.status })
+          .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
+        if (!current || current.status !== "running") return false;
+        const retry = providerRetryState(error, current.counts);
         const [updated] = await tx.update(schema.processingJobs)
-          .set({ status: "failed", errorMessage: message.slice(0, 1000), updatedAt: new Date() })
+          .set(retry ?? { status: "failed", errorMessage: message.slice(0, 1000), updatedAt: new Date() })
           .where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")))
           .returning({ id: schema.processingJobs.id });
         if (!updated) return false;
         await tx.update(schema.campaigns)
-          .set({ status: "failed", updatedAt: new Date() })
+          .set({ status: retry ? "queued" : "failed", updatedAt: new Date() })
           .where(eq(schema.campaigns.id, job.campaignId));
-        return true;
+        return !retry;
       });
       if (failed) console.error(`Processing job ${job.id} failed: ${message}`);
-    } finally {
-      this.active = false;
     }
   }
 
@@ -137,7 +181,8 @@ export class ImportWorker {
         startedAt: job.startedAt ?? new Date(),
         updatedAt: new Date(),
         errorMessage: null,
-      }).where(and(eq(schema.processingJobs.id, jobId), eq(schema.processingJobs.status, "queued")))
+        counts: sql`${schema.processingJobs.counts} - 'providerRetryAtMs'`,
+      }).where(and(eq(schema.processingJobs.id, jobId), eq(schema.processingJobs.status, "queued"), providerRetryDue(schema.processingJobs.counts)))
         .returning({ id: schema.processingJobs.id });
       if (!updated) return false;
       await tx.update(schema.campaigns).set({ status: "processing", updatedAt: new Date() })
@@ -146,33 +191,36 @@ export class ImportWorker {
     });
     if (!claimed) return;
     if (job.stage === "company_fit") {
-      await this.processCompanyFit(job);
+      logMemory(job.campaignId, "company_fit:start");
+      try { await this.processCompanyFit(job); } finally { logMemory(job.campaignId, "company_fit:end"); }
       return;
     }
     if (job.stage === "title_fit") {
-      await this.processTitleFit(job);
+      logMemory(job.campaignId, "title_fit:start");
+      try { await this.processTitleFit(job); } finally { logMemory(job.campaignId, "title_fit:end"); }
       return;
     }
     if (job.stage === "post_fit_checks") {
-      await this.processPostFitChecks(job);
+      logMemory(job.campaignId, "post_fit_checks:start");
+      try { await this.processPostFitChecks(job); } finally { logMemory(job.campaignId, "post_fit_checks:end"); }
       return;
     }
-    const [source] = await this.db.select().from(schema.campaignImports)
+    const [source] = await this.db.select({
+      csvData: schema.campaignImports.csvData,
+      csvObjectKey: schema.campaignImports.csvObjectKey,
+    }).from(schema.campaignImports)
       .where(eq(schema.campaignImports.campaignId, job.campaignId)).limit(1);
     if (!source) throw new Error("Uploaded CSV source is missing");
 
     const prior = (job.counts ?? {}) as Partial<Counts>;
     const counts = { ...emptyCounts(), ...prior };
-    const previouslySeen = await this.db.select({ email: schema.leads.email })
-      .from(schema.leads)
-      .where(and(eq(schema.leads.campaignId, job.campaignId), isNotNull(schema.leads.email)));
-    const seenEmails = new Set(previouslySeen.map(({ email }) => email?.toLowerCase()).filter((email): email is string => Boolean(email)));
     const skipped: SkippedRow[] = [];
     let skippedIndex = 0;
     let batch: Array<ReturnType<typeof mapLead> & { campaignId: string; sourceRow: number; companyFit: "pending" | "dropped"; titleFit: "pending" | "dropped"; dropReason: string | null }> = [];
     let batchErrors: SkippedRow[] = [];
     let batchCounts = emptyCounts();
     let lastLine = job.lastCompletedRow;
+    let flushedBatches = 0;
 
     const flush = async () => {
       if (!batch.length && !batchErrors.length && lastLine <= job.lastCompletedRow) return;
@@ -184,6 +232,29 @@ export class ImportWorker {
         batch = [];
         batchErrors = [];
         return;
+      }
+
+      // Check duplicates against persisted rows and within this bounded batch,
+      // rather than retaining every email in memory for the whole campaign.
+      const candidateEmails = [...new Set(batch.filter((lead) => !lead.dropReason).map((lead) => lead.email).filter((email): email is string => Boolean(email)))];
+      const existingEmails = candidateEmails.length
+        ? await this.db.select({ email: schema.leads.email }).from(schema.leads).where(and(
+          eq(schema.leads.campaignId, job.campaignId),
+          inArray(schema.leads.email, candidateEmails),
+        ))
+        : [];
+      const seenInDatabase = new Set(existingEmails.map(({ email }) => email).filter((email): email is string => Boolean(email)));
+      for (const lead of batch) {
+        if (lead.dropReason || !lead.email) continue;
+        if (seenInDatabase.has(lead.email)) {
+          lead.dropReason = "duplicate_email";
+          lead.companyFit = "dropped";
+          lead.titleFit = "dropped";
+          batchCounts.duplicateEmailDropped += 1;
+        } else {
+          seenInDatabase.add(lead.email);
+          batchCounts.remainingAfterPreprocessing += 1;
+        }
       }
 
       await this.db.transaction(async (tx) => {
@@ -216,9 +287,15 @@ export class ImportWorker {
       batch = [];
       batchErrors = [];
       batchCounts = emptyCounts();
+      flushedBatches += 1;
+      if (flushedBatches % 10 === 0) logMemory(job.campaignId, `import:batch_${flushedBatches}`);
     };
 
-    const parser = Readable.from([source.csvData]).pipe(new Parser({
+    const csvStream = source.csvObjectKey
+      ? await openCsvObject(source.csvObjectKey)
+      : source.csvData ? Readable.from([source.csvData]) : null;
+    if (!csvStream) throw new Error("Uploaded CSV source is missing");
+    const parser = csvStream.pipe(new Parser({
       bom: true,
       columns: (headers: string[]) => headers.map((header) => header.trim()),
       skip_empty_lines: true,
@@ -233,6 +310,7 @@ export class ImportWorker {
     }));
 
     try {
+      logMemory(job.campaignId, "import:start");
       for await (const item of parser as AsyncIterable<{ record: Record<string, string>; info: { lines: number } }>) {
         const rowNumber = item.info.lines;
         while (skippedIndex < skipped.length) {
@@ -253,12 +331,6 @@ export class ImportWorker {
         } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
           dropReason = "malformed_email";
           batchCounts.malformedEmailDropped += 1;
-        } else if (seenEmails.has(email)) {
-          dropReason = "duplicate_email";
-          batchCounts.duplicateEmailDropped += 1;
-        } else {
-          seenEmails.add(email);
-          batchCounts.remainingAfterPreprocessing += 1;
         }
         batch.push({
           ...lead,
@@ -308,6 +380,8 @@ export class ImportWorker {
       });
     } finally {
       parser.destroy();
+      csvStream.destroy();
+      logMemory(job.campaignId, "import:end");
     }
   }
 
@@ -417,9 +491,9 @@ export class ImportWorker {
         fit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'fit')::int`,
         noFit: sql<number>`count(*) filter (where ${schema.leads.companyFit} = 'no_fit')::int`,
       }).from(schema.leads).where(eq(schema.leads.campaignId, job.campaignId));
-      const emptyCounts = emptyResultCounts("company_fit", Number(fitTotals.fit));
       const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
         .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+      const emptyCounts = emptyResultCounts("company_fit", Number(fitTotals.fit));
       await tx.update(schema.processingJobs).set({
         status: "completed",
         stage: "completed",
@@ -491,9 +565,9 @@ export class ImportWorker {
         eq(schema.leads.campaignId, job.campaignId),
         eq(schema.leads.companyFit, "fit"),
       ));
-      const emptyCounts = emptyResultCounts("title_fit", Number(totals.fit));
       const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
         .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+      const emptyCounts = emptyResultCounts("title_fit", Number(totals.fit));
       await tx.update(schema.processingJobs).set({
         status: "completed",
         stage: "completed",

@@ -88,7 +88,7 @@ export const processingJobs = pgTable(
     batchSize: integer("batch_size").default(100).notNull(),
     totalRows: integer("total_rows").default(0).notNull(),
     lastCompletedRow: integer("last_completed_row").default(0).notNull(),
-    counts: jsonb("counts").$type<Partial<ProcessingCounts>>(),
+    counts: jsonb("counts").$type<Partial<ProcessingCounts> & { providerRetryAtMs?: number }>(),
     errorMessage: text("error_message"),
     startedAt: timestamp("started_at", { withTimezone: true }),
     completedAt: timestamp("completed_at", { withTimezone: true }),
@@ -145,7 +145,9 @@ export const campaignImports = pgTable("campaign_imports", {
     .references(() => campaigns.id, { onDelete: "cascade" })
     .primaryKey(),
   csvFileName: text("csv_file_name").notNull(),
-  csvData: bytea("csv_data").notNull(),
+  // Nullable for new object-store uploads; retained for legacy campaign files.
+  csvData: bytea("csv_data"),
+  csvObjectKey: text("csv_object_key"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
