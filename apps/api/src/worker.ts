@@ -6,6 +6,7 @@ import * as schema from "./db/schema.js";
 import { generateQualificationPrompts } from "./prompts.js";
 import { classifyCompanyBatch, companyFacts } from "./company-fit.js";
 import { classifyTitleBatch } from "./title-fit.js";
+import type { FitDecision } from "./fit-results.js";
 import {
   cleanPostFitNameFields,
   emailDomainMatchesCompany,
@@ -309,6 +310,57 @@ export class ImportWorker {
     }
   }
 
+  /** Commit decisions and counters together before requesting unresolved candidates. */
+  private async saveFitDecisions(
+    job: typeof schema.processingJobs.$inferSelect,
+    stage: "company_fit" | "title_fit",
+    decisions: FitDecision[],
+  ): Promise<boolean> {
+    if (this.stopped) return false;
+    return this.db.transaction(async (tx) => {
+      const [activeJob] = await tx.select().from(schema.processingJobs)
+        .where(eq(schema.processingJobs.id, job.id)).for("update");
+      if (!activeJob || activeJob.status !== "running") return false;
+      const fitColumn = stage === "company_fit" ? sql`company_fit` : sql`title_fit`;
+      const reasonColumn = stage === "company_fit" ? sql`company_fit_reason` : sql`title_fit_reason`;
+      const rows = decisions.map((decision) => sql`(
+        ${decision.id}::uuid, ${decision.decision}::fit_status, ${decision.reason}::text
+      )`);
+      const applied = await tx.execute(sql`UPDATE leads AS lead SET
+        ${fitColumn} = decision.decision,
+        ${reasonColumn} = decision.reason,
+        processed_at = now()
+      FROM (VALUES ${sql.join(rows, sql`, `)}) AS decision(id, decision, reason)
+      WHERE lead.id = decision.id AND lead.campaign_id = ${job.campaignId}::uuid
+        AND lead.${fitColumn} = 'pending'
+      RETURNING decision.decision`);
+      const fit = applied.rows.filter((row) => row.decision === "fit").length;
+      const noFit = applied.rows.length - fit;
+      const fitKey = stage === "company_fit" ? "companyFit" : "titleFit";
+      const noFitKey = stage === "company_fit" ? "companyNoFit" : "titleNoFit";
+      const counts = {
+        ...(activeJob.counts ?? {}),
+        [fitKey]: Number(activeJob.counts?.[fitKey] ?? 0) + fit,
+        [noFitKey]: Number(activeJob.counts?.[noFitKey] ?? 0) + noFit,
+      };
+      // Lock campaign counters too: only newly updated rows contribute on replay.
+      const [campaign] = await tx.select({ counts: schema.campaigns.counts })
+        .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).for("update");
+      await tx.update(schema.processingJobs).set({
+        counts, lastCompletedRow: activeJob.lastCompletedRow + applied.rows.length, updatedAt: new Date(),
+      }).where(eq(schema.processingJobs.id, job.id));
+      await tx.update(schema.campaigns).set({
+        counts: {
+          ...(campaign?.counts ?? {}),
+          [fitKey]: Number(campaign?.counts?.[fitKey] ?? 0) + fit,
+          [noFitKey]: Number(campaign?.counts?.[noFitKey] ?? 0) + noFit,
+        },
+        updatedAt: new Date(),
+      }).where(eq(schema.campaigns.id, job.campaignId));
+      return true;
+    });
+  }
+
   private async processCompanyFit(job: typeof schema.processingJobs.$inferSelect) {
     const apiKey = process.env.LLM_API_KEY;
     const model = process.env.LLM_MODEL;
@@ -317,10 +369,6 @@ export class ImportWorker {
       .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
     if (!campaign?.companyFitPrompt?.trim()) throw new Error("Save a company-fit prompt before running company fit.");
 
-    const counts = {
-      companyFit: Number(job.counts?.companyFit ?? 0),
-      companyNoFit: Number(job.counts?.companyNoFit ?? 0),
-    };
     const batchSize = Math.min(Math.max(job.batchSize, 1), 10);
     while (!this.stopped) {
       const [current] = await this.db.select({ status: schema.processingJobs.status })
@@ -340,7 +388,8 @@ export class ImportWorker {
         .orderBy(asc(schema.leads.sourceRow)).limit(batchSize);
       if (!batch.length) break;
 
-      const decisions = await classifyCompanyBatch({
+      await classifyCompanyBatch({
+        onDecisions: (decisions) => this.saveFitDecisions(job, "company_fit", decisions),
         prompt: campaign.companyFitPrompt,
         apiKey,
         model,
@@ -352,49 +401,6 @@ export class ImportWorker {
           facts: companyFacts(lead.rawData ?? {}),
         })),
       });
-      const [afterModel] = await this.db.select({ status: schema.processingJobs.status })
-        .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
-      if (!afterModel || afterModel.status !== "running") return;
-      const batchFit = decisions.filter(({ decision }) => decision === "fit").length;
-      const batchNoFit = decisions.length - batchFit;
-      counts.companyFit += batchFit;
-      counts.companyNoFit += batchNoFit;
-
-      const applied = await this.db.transaction(async (tx) => {
-        const [activeJob] = await tx.select({ status: schema.processingJobs.status })
-          .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
-        if (!activeJob || activeJob.status !== "running") return false;
-        const decisionRows = decisions.map((decision) => sql`(
-          ${decision.id}::uuid, ${decision.decision}::fit_status, ${decision.reason}::text
-        )`);
-        await tx.execute(sql`UPDATE leads AS lead SET
-          company_fit = decision.decision,
-          company_fit_reason = decision.reason,
-          processed_at = now()
-        FROM (VALUES ${sql.join(decisionRows, sql`, `)}) AS decision(id, decision, reason)
-        WHERE lead.id = decision.id AND lead.company_fit = 'pending'`);
-        const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
-          .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
-        const processed = counts.companyFit + counts.companyNoFit;
-        await tx.update(schema.processingJobs).set({
-          status: "running",
-          stage: "company_fit",
-          lastCompletedRow: processed,
-          counts,
-          updatedAt: new Date(),
-        }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
-        await tx.update(schema.campaigns).set({
-          status: "processing",
-          counts: {
-            ...(currentCampaign?.counts ?? {}),
-            companyFit: Number(currentCampaign?.counts?.companyFit ?? 0) + batchFit,
-            companyNoFit: Number(currentCampaign?.counts?.companyNoFit ?? 0) + batchNoFit,
-          },
-          updatedAt: new Date(),
-        }).where(eq(schema.campaigns.id, job.campaignId));
-        return true;
-      });
-      if (!applied) return;
       if (this.stopped) return;
     }
 
@@ -402,7 +408,7 @@ export class ImportWorker {
       .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
     if (!current || current.status !== "running") return;
     await this.db.transaction(async (tx) => {
-      const [activeJob] = await tx.select({ status: schema.processingJobs.status })
+      const [activeJob] = await tx.select({ status: schema.processingJobs.status, counts: schema.processingJobs.counts })
         .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
       if (!activeJob || activeJob.status !== "running") return;
       const [fitTotals] = await tx.select({
@@ -414,7 +420,7 @@ export class ImportWorker {
       await tx.update(schema.processingJobs).set({
         status: "completed",
         stage: "completed",
-        counts,
+        counts: activeJob.counts,
         completedAt: new Date(),
         updatedAt: new Date(),
       }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
@@ -435,10 +441,6 @@ export class ImportWorker {
       .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
     if (!campaign?.titleFitPrompt?.trim()) throw new Error("Save a title-fit prompt before running title fit.");
 
-    const counts = {
-      titleFit: Number(job.counts?.titleFit ?? 0),
-      titleNoFit: Number(job.counts?.titleNoFit ?? 0),
-    };
     const batchSize = Math.min(Math.max(job.batchSize, 1), 40);
     while (!this.stopped) {
       const [current] = await this.db.select({ status: schema.processingJobs.status })
@@ -457,59 +459,17 @@ export class ImportWorker {
 
       const missingTitles = batch.filter((lead) => !lead.title?.trim());
       const withTitles = batch.filter((lead): lead is typeof lead & { title: string } => Boolean(lead.title?.trim()));
-      const decisions = withTitles.length
-        ? await classifyTitleBatch({
-          prompt: campaign.titleFitPrompt,
-          apiKey,
-          model,
-          baseUrl: process.env.LLM_BASE_URL ?? "https://api.openai.com/v1",
-          candidates: withTitles.map(({ id, title }) => ({ id, title })),
-        })
-        : [];
-      decisions.push(...missingTitles.map(({ id }) => ({ id, decision: "no_fit" as const, reason: "Job title is missing." })));
-      const [afterModel] = await this.db.select({ status: schema.processingJobs.status })
-        .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
-      if (!afterModel || afterModel.status !== "running") return;
-      const batchFit = decisions.filter(({ decision }) => decision === "fit").length;
-      const batchNoFit = decisions.length - batchFit;
-      counts.titleFit += batchFit;
-      counts.titleNoFit += batchNoFit;
-
-      const applied = await this.db.transaction(async (tx) => {
-        const [activeJob] = await tx.select({ status: schema.processingJobs.status })
-          .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
-        if (!activeJob || activeJob.status !== "running") return false;
-        const decisionRows = decisions.map((decision) => sql`(
-          ${decision.id}::uuid, ${decision.decision}::fit_status, ${decision.reason}::text
-        )`);
-        await tx.execute(sql`UPDATE leads AS lead SET
-          title_fit = decision.decision,
-          title_fit_reason = decision.reason,
-          processed_at = now()
-        FROM (VALUES ${sql.join(decisionRows, sql`, `)}) AS decision(id, decision, reason)
-        WHERE lead.id = decision.id AND lead.title_fit = 'pending'`);
-        const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
-          .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
-        const processed = counts.titleFit + counts.titleNoFit;
-        await tx.update(schema.processingJobs).set({
-          status: "running",
-          stage: "title_fit",
-          lastCompletedRow: processed,
-          counts,
-          updatedAt: new Date(),
-        }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
-        await tx.update(schema.campaigns).set({
-          status: "processing",
-          counts: {
-            ...(currentCampaign?.counts ?? {}),
-            titleFit: Number(currentCampaign?.counts?.titleFit ?? 0) + batchFit,
-            titleNoFit: Number(currentCampaign?.counts?.titleNoFit ?? 0) + batchNoFit,
-          },
-          updatedAt: new Date(),
-        }).where(eq(schema.campaigns.id, job.campaignId));
-        return true;
+      if (missingTitles.length && !await this.saveFitDecisions(job, "title_fit", missingTitles.map(({ id }) => ({
+        id, decision: "no_fit" as const, reason: "Job title is missing.",
+      })))) return;
+      if (withTitles.length) await classifyTitleBatch({
+        prompt: campaign.titleFitPrompt,
+        apiKey,
+        model,
+        baseUrl: process.env.LLM_BASE_URL ?? "https://api.openai.com/v1",
+        candidates: withTitles.map(({ id, title }) => ({ id, title })),
+        onDecisions: (decisions) => this.saveFitDecisions(job, "title_fit", decisions),
       });
-      if (!applied) return;
       if (this.stopped) return;
     }
 
@@ -517,7 +477,7 @@ export class ImportWorker {
       .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).limit(1);
     if (!current || current.status !== "running") return;
     await this.db.transaction(async (tx) => {
-      const [activeJob] = await tx.select({ status: schema.processingJobs.status })
+      const [activeJob] = await tx.select({ status: schema.processingJobs.status, counts: schema.processingJobs.counts })
         .from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
       if (!activeJob || activeJob.status !== "running") return;
       const [totals] = await tx.select({
@@ -532,7 +492,7 @@ export class ImportWorker {
       await tx.update(schema.processingJobs).set({
         status: "completed",
         stage: "completed",
-        counts,
+        counts: activeJob.counts,
         completedAt: new Date(),
         updatedAt: new Date(),
       }).where(and(eq(schema.processingJobs.id, job.id), eq(schema.processingJobs.status, "running")));
