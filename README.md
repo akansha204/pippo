@@ -47,3 +47,16 @@ Requirements: Node.js 20+, pnpm 11.25.0, and a Neon PostgreSQL project.
 For a Vercel deployment, set `NEXT_PUBLIC_API_URL` to the Railway API URL. Also set `COMPANY_FIT_ACTION_TOKEN` as a server-only Vercel environment variable with the same value configured on Railway (and optionally `TITLE_FIT_ACTION_TOKEN` if using a separate title-fit token). The dashboard sends scoring actions through Next.js server routes, which add the token before forwarding to the API. Do not use a `NEXT_PUBLIC_` prefix for either token.
 
 `pnpm build`, `pnpm typecheck`, and `pnpm lint` check the project.
+
+## Company evidence readiness
+
+After preprocessing, open a campaign's **Overview** and review **Company evidence** before starting company fit:
+
+1. Match source columns to company name/domain, industry, employee count, country, description, and other company facts. Suggestions only use explicit company headers; generic City, State, and Headline columns need human confirmation. Previous fit verdicts are never accepted as evidence.
+2. Confirm the evidence fields the ICP requires and the suggested industry, country, and employee bounds. Suggestions are conservative keyword/range extraction, not a complete interpretation of every ICP. The saved prompt and original ICP still apply during scoring.
+3. Confirm settings to queue a background evidence scan. It processes 500 raw records at a time, saving coverage and a source-row checkpoint together. Paused scans resume safely; an incomplete or failed scan cannot enable scoring.
+4. Review coverage and filter **Evidence: Needs review** to see missing fields. Only leads with a company identity and all required facts are eligible for model calls. Evidence availability does not itself mean the company fits the ICP.
+
+Readiness uses separate `ready` / `needs_review` / `unreviewed` states; missing evidence does not overwrite company/title fit decisions or turn into `no_fit`. Evidence settings lock once scoring starts to avoid mixing interpretations. Legacy campaigns can confirm settings once for their remaining unscored leads while preserving prior decisions. Create a new campaign for different criteria after scoring.
+
+The readiness schema migration must be applied with the normal `pnpm db:migrate` workflow before deploying this version. No new environment variables or model calls are needed for the evidence scan. To run the optional regression against the supplied local CSV, set `READINESS_TEST_CSV` when running the API tests; it is never uploaded by that test.
