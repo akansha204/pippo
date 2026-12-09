@@ -1,0 +1,1 @@
+CREATE INDEX "leads_pending_company_by_row_idx" ON "leads" USING btree ("campaign_id","readiness_status","source_row") WHERE "leads"."company_fit" = 'pending' AND "leads"."drop_reason" IS NULL;

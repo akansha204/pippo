@@ -9,6 +9,7 @@ export function emptyResultCounts(stage: "company_fit" | "title_fit", fitCount: 
     ...(stage === "company_fit" ? { titleFit: 0, titleNoFit: 0 } : {}),
     personalEmailDropped: 0,
     domainMismatchDropped: 0,
+    domainUnverified: 0,
     qualified: 0,
   };
 }

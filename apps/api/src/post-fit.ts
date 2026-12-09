@@ -1,3 +1,5 @@
+import { verifyCompanyDomain } from "./domain-verification.js";
+
 const personalEmailProviders = new Set([
   "gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "hotmail.com", "outlook.com",
   "live.com", "msn.com", "icloud.com", "me.com", "aol.com", "protonmail.com", "proton.me",
@@ -25,11 +27,6 @@ const companySuffixes = [
   /(?:,\s*|\s+)sa\.?$/i,
 ];
 
-const multiPartPublicSuffixes = new Set([
-  "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au", "co.nz", "co.in", "firm.in",
-  "net.in", "org.in", "com.sg", "com.my", "com.br", "com.mx", "co.jp", "co.kr", "com.hk",
-]);
-
 export function normalizeDomain(value: string | null | undefined) {
   if (!value?.trim()) return null;
   const input = value.trim().toLowerCase();
@@ -45,19 +42,8 @@ export function isPersonalEmailProvider(domain: string, companyDomain: string | 
   return personalEmailProviders.has(domain) && domain !== companyDomain;
 }
 
-function registrableLabel(domain: string) {
-  const labels = domain.split(".").filter(Boolean);
-  if (labels.length < 2) return domain;
-  const suffix = labels.slice(-2).join(".");
-  return multiPartPublicSuffixes.has(suffix) && labels.length >= 3
-    ? labels.at(-3)!
-    : labels.at(-2)!;
-}
-
 export function emailDomainMatchesCompany(emailDomain: string, companyDomain: string | null) {
-  if (!companyDomain) return true;
-  if (emailDomain === companyDomain) return true;
-  return registrableLabel(emailDomain) === registrableLabel(companyDomain);
+  return verifyCompanyDomain(emailDomain, companyDomain).status === "matched";
 }
 
 export function cleanPersonName(input: string | null | undefined) {

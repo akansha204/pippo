@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { afterEach, beforeEach, test } from "node:test";
 import { ImportWorker } from "../src/worker.js";
 import * as schema from "../src/db/schema.js";
+import { suggestMapping } from "../src/readiness.js";
 import { readCsvHeaders } from "../src/empty-results.js";
 
 const originalKey = process.env.LLM_API_KEY;
@@ -44,7 +45,7 @@ function fixture(stage: "company_fit" | "title_fit", fit: number, status = "runn
     select: () => ({ from: (table: unknown) => {
       if (table === schema.leads && failRead) throw new Error("Database read failed");
       if (table === schema.leads) return { where: () => ({ orderBy: () => ({ limit: async () => [] }) }) };
-      return query(table === schema.processingJobs ? [state.job] : [{ companyFitPrompt: "Test ICP", titleFitPrompt: "Test roles" }]);
+      return query(table === schema.processingJobs ? [state.job] : [{ companyFitPrompt: "Test ICP", titleFitPrompt: "Test roles", readinessConfig: { mapping: suggestMapping([]), required: [], criteria: { industries: [], countries: [], employeeMin: null, employeeMax: null } } }]);
     } }),
     transaction: async (run: (value: unknown) => Promise<void>) => run(tx),
   };

@@ -1,21 +1,23 @@
 import { Readable } from "node:stream";
 import { Parser } from "csv-parse";
-import { and, asc, eq, inArray, isNotNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, notInArray, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./db/schema.js";
 import { generateQualificationPrompts } from "./prompts.js";
-import { classifyCompanyBatch, companyFacts } from "./company-fit.js";
+import { classifyCompanyBatch } from "./company-fit.js";
 import { classifyTitleBatch } from "./title-fit.js";
 import { providerRetryDue, providerRetryState } from "./provider-retry.js";
 import type { FitDecision } from "./fit-results.js";
 import { openCsvObject } from "./storage.js";
 import { emptyResultCounts } from "./empty-results.js";
+import { verifyCompanyDomain, validatedCompanyDomain } from "./domain-verification.js";
 import {
   cleanPostFitNameFields,
-  emailDomainMatchesCompany,
   isPersonalEmailProvider,
   normalizeDomain,
 } from "./post-fit.js";
+
+import { assessReadiness, addToSummary, criteriaInstructions, emptyReadinessSummary } from "./readiness.js";
 
 type Db = NodePgDatabase<typeof schema>;
 type Counts = {
@@ -190,6 +192,10 @@ export class ImportWorker {
       return true;
     });
     if (!claimed) return;
+    if (job.stage === "data_readiness") {
+      await this.processDataReadiness(job);
+      return;
+    }
     if (job.stage === "company_fit") {
       logMemory(job.campaignId, "company_fit:start");
       try { await this.processCompanyFit(job); } finally { logMemory(job.campaignId, "company_fit:end"); }
@@ -436,14 +442,56 @@ export class ImportWorker {
     });
   }
 
+  private async processDataReadiness(job: typeof schema.processingJobs.$inferSelect) {
+    const [campaign] = await this.db.select().from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
+    if (!campaign?.readinessConfig) throw new Error("Confirm column mapping and ICP requirements first.");
+    let cursor = job.lastCompletedRow;
+    // Summary and source-row cursor are checkpointed together, so resumed scans do not double-count.
+    const summary = campaign.readinessSummary ?? { ...emptyReadinessSummary(), baselineScored: Number(campaign.counts?.companyFit ?? 0) + Number(campaign.counts?.companyNoFit ?? 0) };
+    while (!this.stopped) {
+      const batch = await this.db.select({ id: schema.leads.id, sourceRow: schema.leads.sourceRow, rawData: schema.leads.rawData })
+        .from(schema.leads).where(and(eq(schema.leads.campaignId, job.campaignId), gt(schema.leads.sourceRow, cursor), eq(schema.leads.companyFit, "pending"), isNull(schema.leads.dropReason)))
+        .orderBy(asc(schema.leads.sourceRow)).limit(500);
+      const nextSummary = structuredClone(summary);
+      nextSummary.complete = batch.length < 500;
+      const decisions = batch.map((lead) => {
+        const result = assessReadiness(lead.rawData, campaign.readinessConfig!);
+        addToSummary(nextSummary, result);
+        return { ...lead, ...result };
+      });
+      const applied = await this.db.transaction(async (tx) => {
+        const [active] = await tx.select().from(schema.processingJobs).where(eq(schema.processingJobs.id, job.id)).for("update");
+        if (!active || active.status !== "running" || this.stopped) return false;
+        if (decisions.length) {
+          const rows = decisions.map((item) => sql`(${item.id}::uuid, ${JSON.stringify(item.facts)}::jsonb, ${item.status}::text, ${JSON.stringify(item.missingFields)}::jsonb)`);
+          await tx.execute(sql`UPDATE leads AS lead SET company_evidence = result.facts, company = result.facts->>'company',
+            company_domain = result.facts->>'domain', readiness_status = result.status, missing_fields = result.missing
+            FROM (VALUES ${sql.join(rows, sql`, `)}) AS result(id,facts,status,missing)
+            WHERE lead.id = result.id AND lead.campaign_id = ${job.campaignId}::uuid AND lead.company_fit = 'pending'`);
+        }
+        const complete = batch.length < 500;
+        await tx.update(schema.processingJobs).set({ status: complete ? "completed" : "running", stage: complete ? "completed" : "data_readiness",
+          lastCompletedRow: batch.at(-1)?.sourceRow ?? cursor, counts: { dataReadiness: nextSummary.total },
+          ...(complete ? { completedAt: new Date() } : {}), updatedAt: new Date(),
+        }).where(eq(schema.processingJobs.id, job.id));
+        await tx.update(schema.campaigns).set({ readinessSummary: nextSummary, status: complete ? "completed" : "processing", updatedAt: new Date() }).where(eq(schema.campaigns.id, job.campaignId));
+        return true;
+      });
+      if (!applied || batch.length < 500) return;
+      Object.assign(summary, nextSummary);
+      cursor = batch.at(-1)!.sourceRow;
+    }
+  }
+
   private async processCompanyFit(job: typeof schema.processingJobs.$inferSelect) {
     const apiKey = process.env.LLM_API_KEY;
     const model = process.env.LLM_MODEL;
     if (!apiKey || !model) throw new Error("Company-fit requires LLM_API_KEY and LLM_MODEL in the API environment.");
-    const [campaign] = await this.db.select({ companyFitPrompt: schema.campaigns.companyFitPrompt })
+    const [campaign] = await this.db.select({ companyFitPrompt: schema.campaigns.companyFitPrompt, readinessConfig: schema.campaigns.readinessConfig })
       .from(schema.campaigns).where(eq(schema.campaigns.id, job.campaignId)).limit(1);
     if (!campaign?.companyFitPrompt?.trim()) throw new Error("Save a company-fit prompt before running company fit.");
 
+    if (!campaign.readinessConfig) throw new Error("Confirm company evidence before scoring pending leads.");
     const batchSize = Math.min(Math.max(job.batchSize, 1), 10);
     while (!this.stopped) {
       const [current] = await this.db.select({ status: schema.processingJobs.status })
@@ -453,11 +501,12 @@ export class ImportWorker {
         id: schema.leads.id,
         company: schema.leads.company,
         companyDomain: schema.leads.companyDomain,
-        rawData: schema.leads.rawData,
+        companyEvidence: schema.leads.companyEvidence,
       }).from(schema.leads)
         .where(and(
           eq(schema.leads.campaignId, job.campaignId),
           eq(schema.leads.companyFit, "pending"),
+          eq(schema.leads.readinessStatus, "ready"),
           sql`${schema.leads.dropReason} is null`,
         ))
         .orderBy(asc(schema.leads.sourceRow)).limit(batchSize);
@@ -465,7 +514,7 @@ export class ImportWorker {
 
       await classifyCompanyBatch({
         onDecisions: (decisions) => this.saveFitDecisions(job, "company_fit", decisions),
-        prompt: campaign.companyFitPrompt,
+        prompt: campaign.companyFitPrompt + criteriaInstructions(campaign.readinessConfig),
         apiKey,
         model,
         baseUrl: process.env.LLM_BASE_URL ?? "https://api.openai.com/v1",
@@ -473,7 +522,7 @@ export class ImportWorker {
           id: lead.id,
           company: lead.company,
           domain: lead.companyDomain,
-          facts: companyFacts(lead.rawData ?? {}),
+          facts: lead.companyEvidence ?? {},
         })),
       });
       if (this.stopped) return;
@@ -589,6 +638,7 @@ export class ImportWorker {
     const counts = {
       personalEmailDropped: Number(job.counts?.personalEmailDropped ?? 0),
       domainMismatchDropped: Number(job.counts?.domainMismatchDropped ?? 0),
+      domainUnverified: Number(job.counts?.domainUnverified ?? 0),
       qualified: Number(job.counts?.qualified ?? 0),
     };
     let checked = job.lastCompletedRow;
@@ -616,22 +666,25 @@ export class ImportWorker {
 
       const checkedAt = new Date();
       const decisions = batch.map((lead) => {
-        const companyDomain = normalizeDomain(lead.companyDomain);
+        const verification = verifyCompanyDomain(lead.email?.split("@").at(-1), lead.companyDomain);
+        const companyDomain = validatedCompanyDomain(lead.companyDomain);
         const emailDomain = normalizeDomain(lead.email?.split("@").at(-1));
         let dropReason: string | null = null;
         if (emailDomain && isPersonalEmailProvider(emailDomain, companyDomain)) {
           dropReason = "personal_email";
-        } else if (emailDomain && !emailDomainMatchesCompany(emailDomain, companyDomain)) {
+        } else if (verification.status === "mismatch") {
           dropReason = "domain_mismatch";
         }
         const cleaned = cleanPostFitNameFields(lead);
-        return { id: lead.id, dropReason, ...cleaned };
+        return { id: lead.id, dropReason, domainCheckStatus: verification.status, domainCheckReason: verification.reason, ...cleaned };
       });
       const batchPersonalEmailDropped = decisions.filter(({ dropReason }) => dropReason === "personal_email").length;
       const batchDomainMismatchDropped = decisions.filter(({ dropReason }) => dropReason === "domain_mismatch").length;
-      const batchQualified = decisions.length - batchPersonalEmailDropped - batchDomainMismatchDropped;
+      const batchDomainUnverified = decisions.filter((result) => !result.dropReason && result.domainCheckStatus === "unverified").length;
+      const batchQualified = decisions.filter((result) => !result.dropReason && result.domainCheckStatus === "matched").length;
       counts.personalEmailDropped += batchPersonalEmailDropped;
       counts.domainMismatchDropped += batchDomainMismatchDropped;
+      counts.domainUnverified += batchDomainUnverified;
       counts.qualified += batchQualified;
       checked += decisions.length;
 
@@ -643,7 +696,7 @@ export class ImportWorker {
           ${result.fullName}::text,
           ${result.company}::text,
           ${JSON.stringify(result.rawData)}::jsonb,
-          ${result.dropReason}::text
+          ${result.dropReason}::text, ${result.domainCheckStatus}::text, ${result.domainCheckReason}::text
         )`);
         await tx.execute(sql`UPDATE leads AS lead SET
           first_name = decision.first_name,
@@ -652,10 +705,13 @@ export class ImportWorker {
           company = decision.company,
           raw_data = decision.raw_data,
           drop_reason = decision.drop_reason,
+          domain_check_status = decision.domain_check_status,
+          domain_check_reason = decision.domain_check_reason,
+          domain_checked_at = ${checkedAt},
           post_fit_checked = true,
           processed_at = ${checkedAt}
         FROM (VALUES ${sql.join(decisionRows, sql`, `)}) AS decision(
-          id, first_name, last_name, full_name, company, raw_data, drop_reason
+          id, first_name, last_name, full_name, company, raw_data, drop_reason, domain_check_status, domain_check_reason
         )
         WHERE lead.id = decision.id AND lead.post_fit_checked = false`);
         const [currentCampaign] = await tx.select({ counts: schema.campaigns.counts })
@@ -673,6 +729,7 @@ export class ImportWorker {
             ...(currentCampaign?.counts ?? {}),
             personalEmailDropped: Number(currentCampaign?.counts?.personalEmailDropped ?? 0) + batchPersonalEmailDropped,
             domainMismatchDropped: Number(currentCampaign?.counts?.domainMismatchDropped ?? 0) + batchDomainMismatchDropped,
+            domainUnverified: Number(currentCampaign?.counts?.domainUnverified ?? 0) + batchDomainUnverified,
             qualified: Number(currentCampaign?.counts?.qualified ?? 0) + batchQualified,
           },
           updatedAt: new Date(),

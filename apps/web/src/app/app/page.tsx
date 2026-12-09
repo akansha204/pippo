@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { ReadinessPanel } from "@/components/readiness-panel";
+import { DomainReview } from "@/components/domain-review";
 import * as AlertDialog from "@radix-ui/react-alert-dialog";
 
 type Job = {
@@ -25,6 +27,8 @@ type Campaign = {
   titleFitPrompt: string | null;
   createdAt: string;
   counts: Record<string, number> | null;
+  readinessConfig?: object | null;
+  readinessSummary?: { complete: boolean; baselineScored: number; total: number; ready: number; review: number } | null;
   job?: Job | null;
 };
 type CampaignDetails = { campaign: Campaign; job: Job | null; importErrors: Array<{ id: string; rowNumber: number | null; message: string }>; files?: { csvFileName: string | null; icpFileName: string | null } };
@@ -39,8 +43,10 @@ type QualifiedLead = {
   companyFitReason: string | null;
   titleFitReason: string | null;
 };
-type CampaignLead = QualifiedLead & { firstName: string | null; lastName: string | null; companyFit: string; titleFit: string; dropReason: string | null };
+type CampaignLead = QualifiedLead & { firstName: string | null; lastName: string | null; companyFit: string; titleFit: string; dropReason: string | null; readinessStatus: string; missingFields: string[]; postFitChecked: boolean; domainCheckStatus: string; domainCheckReason?: string | null };
 type CampaignTab = "overview" | "prompts" | "files" | "leads";
+
+const evidenceLabels: Record<string, string> = { company_identity: "company name or domain", employeeCount: "employee count", company: "company name", domain: "company domain", country: "company country", location: "company location", industry: "industry", description: "company description", revenue: "revenue", founded: "founded year" };
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 const statusStyle: Record<string, string> = {
@@ -60,6 +66,7 @@ function progress(job: Job | null | undefined) {
   if (!job) return 0;
   if (job.status === "completed") return 100;
   if (job.totalRows <= 0) return 0;
+  if (job.stage === "data_readiness") return Math.min(99, Math.round(((job.counts?.dataReadiness ?? 0) / job.totalRows) * 100));
   return Math.min(99, Math.round((job.lastCompletedRow / job.totalRows) * 100));
 }
 
@@ -69,12 +76,14 @@ function stageLabel(job: Job | null | undefined) {
     if (Object.hasOwn(job.counts ?? {}, "qualified")) return job.counts?.qualified === 0 ? "Complete · no qualified leads" : "Qualified list ready";
     if (Object.hasOwn(job.counts ?? {}, "titleFit")) return "Title fit complete";
     if (Object.hasOwn(job.counts ?? {}, "companyFit")) return "Company fit complete";
+    if (Object.hasOwn(job.counts ?? {}, "dataReadiness")) return "Company evidence checked";
     return "Preprocessing complete";
   }
   const labels: Record<string, string> = {
     import: "Importing leads",
     preprocessing: "Preprocessing",
     prompt_generation: "Generating prompts",
+    data_readiness: "Checking company evidence",
     company_fit: "Company fit",
     title_fit: "Title fit",
     post_fit_checks: "Post-fit checks",
@@ -88,12 +97,14 @@ function campaignProgress(job: Job | null | undefined) {
     if (Object.hasOwn(job.counts ?? {}, "qualified")) return 100;
     if (Object.hasOwn(job.counts ?? {}, "titleFit")) return 75;
     if (Object.hasOwn(job.counts ?? {}, "companyFit")) return 50;
+    if (Object.hasOwn(job.counts ?? {}, "dataReadiness")) return 25;
     if (Object.hasOwn(job.counts ?? {}, "imported")) return 25;
     return 0;
   }
   const stageStart: Record<string, number> = {
     import: 0,
     preprocessing: 0,
+    data_readiness: 0.25,
     prompt_generation: 0.25,
     company_fit: 0.25,
     title_fit: 0.5,
@@ -128,6 +139,7 @@ function nextAction(job: Job | null | undefined) {
   if (job.status === "failed") {
     if (/HTTP (401|403)|status (401|403)\b/.test(job.errorMessage ?? "")) return "Ask the application owner to correct the model provider credentials or permissions before retrying. Repeated retries will not repair authentication. Saved decisions are kept.";
     if (/HTTP 429|status 429\b/.test(job.errorMessage ?? "")) return "Check the provider's quota and reset time before retrying. Saved decisions are kept.";
+    if (job.stage === "data_readiness") return "Confirm your evidence settings and recheck above. Scoring waits for a complete evidence scan.";
     if (job.stage === "company_fit") return "Review the error, then run Company fit again below. Saved decisions are kept; the retry picks up pending leads.";
     if (job.stage === "title_fit") return "Review the error, then run Title fit again below. Saved decisions are kept; the retry picks up pending leads.";
     if (job.stage === "post_fit_checks") return "Review the error, then restart the final checks below. Previously saved lead decisions remain available.";
@@ -141,7 +153,8 @@ function nextAction(job: Job | null | undefined) {
     if (Number(job.counts?.companyFit ?? 0) === 0) return "No companies passed this stage, so Title fit has no leads to process. Review the fit counts and decisions.";
     return "Next, run Title fit for leads whose companies passed.";
   }
-  if (Object.hasOwn(job.counts ?? {}, "imported")) return "Review the generated prompts, then start Company fit.";
+  if (Object.hasOwn(job.counts ?? {}, "dataReadiness")) return "Review the evidence coverage, then score the leads with enough company facts.";
+  if (Object.hasOwn(job.counts ?? {}, "imported")) return "Confirm your column mapping and ICP requirements, check evidence, then review prompts before company scoring.";
   return "Review the campaign details and continue with the next available step.";
 }
 
@@ -175,7 +188,10 @@ export default function Home() {
   const [campaignLeadsPage, setCampaignLeadsPage] = useState(0);
   const [companyFitFilter, setCompanyFitFilter] = useState("all");
   const [titleFitFilter, setTitleFitFilter] = useState("all");
+  const [evidenceDirty, setEvidenceDirty] = useState(false);
+  const [readinessFilter, setReadinessFilter] = useState("all");
   const [readyForOutreachOnly, setReadyForOutreachOnly] = useState(false);
+  const [domainReviewOnly, setDomainReviewOnly] = useState(false);
   const [campaignLeadsBusy, setCampaignLeadsBusy] = useState(false);
   const [clockNow, setClockNow] = useState(0);
 
@@ -261,7 +277,9 @@ export default function Home() {
     const loadLeads = async () => {
       setCampaignLeadsBusy(true);
       const params = new URLSearchParams({ limit: "25", offset: String(campaignLeadsPage * 25) });
+      if (readinessFilter !== "all") params.set("readiness", readinessFilter);
       if (readyForOutreachOnly) params.set("readyForOutreach", "true");
+      if (domainReviewOnly) params.set("domainReview", "true");
       if (companyFitFilter !== "all") params.set("companyFit", companyFitFilter);
       if (titleFitFilter !== "all") params.set("titleFit", titleFitFilter);
       try {
@@ -281,7 +299,7 @@ export default function Home() {
     void loadLeads();
     const interval = window.setInterval(() => void loadLeads(), 5000);
     return () => { disposed = true; window.clearInterval(interval); };
-  }, [selectedCampaignId, campaignTab, campaignLeadsPage, companyFitFilter, titleFitFilter, readyForOutreachOnly]);
+  }, [selectedCampaignId, campaignTab, campaignLeadsPage, companyFitFilter, titleFitFilter, readyForOutreachOnly, readinessFilter, domainReviewOnly]);
 
   const totals = useMemo(() => campaigns.reduce((sum, campaign) => sum + (campaign.totalLeads ?? 0), 0), [campaigns]);
   const qualifiedAcrossCampaigns = useMemo(() => campaigns.reduce((sum, campaign) => sum + (campaign.counts?.qualified ?? 0), 0), [campaigns]);
@@ -355,6 +373,8 @@ export default function Home() {
       setCampaignLeadsPage(0);
       setCampaignLeads([]);
       setCampaignLeadsTotal(0);
+      setEvidenceDirty(false);
+      setReadinessFilter("all");
       setCompanyFitFilter("all");
       setTitleFitFilter("all");
       setReadyForOutreachOnly(false);
@@ -481,7 +501,9 @@ export default function Home() {
   const readyLeads = selected?.campaign.counts?.remainingAfterPreprocessing ?? 0;
   const companyFitCount = selected?.campaign.counts?.companyFit ?? 0;
   const companyNoFitCount = selected?.campaign.counts?.companyNoFit ?? 0;
-  const companyFitPending = Math.max(0, readyLeads - companyFitCount - companyNoFitCount);
+  const companyFitPending = selected?.campaign.readinessSummary
+    ? Math.max(0, selected.campaign.readinessSummary.ready - Math.max(0, companyFitCount + companyNoFitCount - selected.campaign.readinessSummary.baselineScored))
+    : Math.max(0, readyLeads - companyFitCount - companyNoFitCount);
   const titleFitCount = selected?.campaign.counts?.titleFit ?? 0;
   const titleNoFitCount = selected?.campaign.counts?.titleNoFit ?? 0;
   const titleFitPending = Math.max(0, companyFitCount - titleFitCount - titleNoFitCount);
@@ -501,7 +523,8 @@ export default function Home() {
     promptDrafts.companyFitPrompt !== (selected.campaign.companyFitPrompt ?? "")
     || promptDrafts.titleFitPrompt !== (selected.campaign.titleFitPrompt ?? "")
   ));
-  const companyFitReady = ["completed", "failed"].includes(selected?.job?.status ?? "") && Boolean(selected?.campaign.companyFitPrompt?.trim());
+  const companyFitReady = ["completed", "failed"].includes(selected?.job?.status ?? "") && Boolean(selected?.campaign.companyFitPrompt?.trim())
+    && Boolean(selected?.campaign.readinessConfig && selected.campaign.readinessSummary?.complete) && !evidenceDirty;
 
   return (
     <main className="min-h-screen bg-[#f7f8fa] text-slate-900">
@@ -551,12 +574,15 @@ export default function Home() {
         </form></div></section></div></div>}
 
       {selected && <div className="fixed inset-0 z-30 overflow-y-auto bg-[#f7f8fa]"><aside className="fixed inset-y-0 left-0 z-10 hidden w-[248px] border-r border-slate-200 bg-white px-5 py-6 lg:block"><Link href="/app" className="text-[22px] font-bold tracking-tight">pippo<span className="text-indigo-600">.</span></Link><p className="mt-11 text-[10px] font-bold uppercase tracking-[0.17em] text-slate-400">Workspace</p><button onClick={() => setSelected(null)} className="mt-3 flex w-full items-center gap-3 rounded-lg bg-indigo-50 px-3 py-2.5 text-sm font-semibold text-indigo-700">▦ <span>Campaigns</span></button><div className="mt-2 flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-slate-500">⚙ <span>Settings</span></div></aside><div className="min-h-screen lg:pl-[248px]"><header className="sticky top-0 z-10 flex h-[68px] items-center justify-between border-b border-slate-200 bg-white/90 px-5 backdrop-blur sm:px-9"><div className="flex min-w-0 items-center gap-3"><button onClick={() => setSelected(null)} className="text-lg text-slate-500 hover:text-indigo-600" aria-label="Back to campaigns">←</button><div className="truncate text-sm font-semibold text-slate-800">{selected.campaign.name}</div></div><Status value={selected.job?.status ?? selected.campaign.status} /></header><section className="mx-auto max-w-6xl px-5 py-6 sm:px-9 sm:py-9"><div className="flex flex-wrap items-center justify-between gap-4"><div><p className="text-xs font-bold uppercase tracking-[0.16em] text-indigo-600">Campaign workspace</p><h1 className="mt-1 text-2xl font-semibold tracking-tight">{selected.campaign.name}</h1></div>{selected.job?.status === "running" ? <button onClick={() => void jobAction(selected.campaign.id, "pause")} className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-semibold hover:bg-slate-50">Pause job</button> : selected.job?.status === "paused" ? <button onClick={() => void jobAction(selected.campaign.id, "resume")} className="rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700">Resume job</button> : null}</div><nav className="mt-6 flex gap-6 overflow-x-auto border-b border-slate-200" aria-label="Campaign sections">{(["overview", "prompts", "files", "leads"] as CampaignTab[]).map((tab) => <button key={tab} onClick={() => setCampaignTab(tab)} className={`shrink-0 border-b-2 px-1 pb-3 text-sm font-medium capitalize ${campaignTab === tab ? "border-indigo-600 text-indigo-700" : "border-transparent text-slate-500 hover:text-slate-800"}`}>{tab}</button>)}</nav><div className="pt-6">
+        <div className={campaignTab === "overview" ? "" : "hidden"}>
+        <ReadinessPanel key={selected.campaign.id} apiUrl={apiUrl} campaignId={selected.campaign.id} onDirtyChange={setEvidenceDirty} onReview={() => { setDomainReviewOnly(false); setReadinessFilter("needs_review"); setReadyForOutreachOnly(false); setCompanyFitFilter("all"); setTitleFitFilter("all"); setCampaignLeadsPage(0); setCampaignLeads([]); setCampaignTab("leads"); }} />
+        </div>
         {campaignTab === "overview" && <>
         <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-semibold">Qualification progress</h2>
-              <p className="mt-1 text-xs text-slate-500">{stageLabel(selected.job)} · {selected.job?.lastCompletedRow.toLocaleString() ?? 0} of {selected.job?.totalRows.toLocaleString() ?? 0} {selected.job?.stage === "import" || selected.job?.stage === "preprocessing" ? "CSV rows processed" : "leads scored"}</p>
+              <p className="mt-1 text-xs text-slate-500">{stageLabel(selected.job)} · {(Object.hasOwn(selected.job?.counts ?? {}, "dataReadiness") ? selected.job?.counts?.dataReadiness ?? 0 : selected.job?.lastCompletedRow ?? 0).toLocaleString()} of {selected.job?.totalRows.toLocaleString() ?? 0} {selected.job?.stage === "import" || selected.job?.stage === "preprocessing" ? "CSV rows processed" : selected.job?.stage === "data_readiness" ? "leads checked" : "leads scored"}</p>
               <p className="mt-1 text-xs text-slate-500" aria-live="polite">{jobActivity(selected.job, clockNow)}</p>
             </div>
             <Status value={selected.job?.status ?? selected.campaign.status} />
@@ -565,7 +591,7 @@ export default function Home() {
             {["Import", "Clean", "Company Fit", "Title Fit", "Finalize"].map((step, index) => {
               const activeIndex = selected.job?.status === "completed"
                 ? (postFitComplete ? 5 : hasTitleFitResults ? 4 : hasCompanyFitResults ? 3 : 2)
-                : ({ import: 0, preprocessing: 1, prompt_generation: 1, company_fit: 2, title_fit: 3, post_fit_checks: 4 }[selected.job?.stage ?? "import"] ?? 0);
+                : ({ import: 0, preprocessing: 1, prompt_generation: 1, data_readiness: 2, company_fit: 2, title_fit: 3, post_fit_checks: 4 }[selected.job?.stage ?? "import"] ?? 0);
               const complete = index < activeIndex;
               const active = index === activeIndex && activeIndex < 5;
               const skipped = postFitComplete && ((index === 3 && companyFitCount === 0) || (index === 4 && titleFitCount === 0));
@@ -599,7 +625,7 @@ export default function Home() {
                 : titleFitCount === 0 ? "No contacts matched your target roles. Final checks were skipped because no leads were eligible."
                   : "No contacts passed all final checks. Review the drop reasons; your CSV will contain column headers only."
               : "Both fit checks passed and email/domain checks are clear. Review the match reasons before you export."}</p></div>
-            <div className="flex flex-wrap gap-2"><button type="button" onClick={() => { setReadyForOutreachOnly(true); setCompanyFitFilter("all"); setTitleFitFilter("all"); setCampaignLeadsPage(0); setCampaignTab("leads"); }} className="rounded-lg bg-emerald-700 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800">Review contact-ready leads</button><a href={`${apiUrl}/api/campaigns/${selected.campaign.id}/qualified-leads.csv`} className="rounded-lg border border-emerald-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100">Export ready list</a></div>
+            <div className="flex flex-wrap gap-2"><button type="button" onClick={() => { setReadyForOutreachOnly(true); setDomainReviewOnly(false); setReadinessFilter("all"); setCompanyFitFilter("all"); setTitleFitFilter("all"); setCampaignLeadsPage(0); setCampaignTab("leads"); }} className="rounded-lg bg-emerald-700 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800">Review contact-ready leads</button><a href={`${apiUrl}/api/campaigns/${selected.campaign.id}/qualified-leads.csv`} className="rounded-lg border border-emerald-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100">Export ready list</a></div>
           </div>}
         </section>
         </>}
@@ -617,7 +643,8 @@ export default function Home() {
           <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">Company fit</h3><p className="mt-1 text-xs leading-5 text-slate-500">Compare each remaining company with the campaign ICP. Results are saved in batches of up to 10.</p></div>{selected.job?.stage === "company_fit" && <Status value={selected.job.status} />}</div>
           {(selected.job?.status === "completed" || selected.job?.stage === "company_fit") && readyLeads > 0 ? <>
             <div className="mt-4 grid grid-cols-3 gap-2"><div className="rounded-lg bg-emerald-50 p-3"><p className="text-xs text-emerald-700">Fit</p><p className="mt-1 text-xl font-semibold text-emerald-800">{companyFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-600">No fit</p><p className="mt-1 text-xl font-semibold text-slate-800">{companyNoFitCount.toLocaleString()}</p></div><div className="rounded-lg bg-indigo-50 p-3"><p className="text-xs text-indigo-700">Pending</p><p className="mt-1 text-xl font-semibold text-indigo-800">{companyFitPending.toLocaleString()}</p></div></div>
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="max-w-xs text-xs leading-5 text-slate-500">Company names/domains and available industry, size, location, and description facts go to your configured LLM provider.</p><button type="button" disabled={!companyFitReady || !companyFitPending || promptDraftIsDirty || fitBusy} onClick={() => setConfirmationStage("company_fit")} className="rounded-lg bg-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">{fitBusy ? "Starting…" : selected.job?.stage === "company_fit" && ["queued", "running", "paused"].includes(selected.job.status) ? "Company fit in progress" : "Run company fit"}</button></div>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><p className="max-w-xs text-xs leading-5 text-slate-500">Company names/domains and available industry, size, location, and description facts go to your configured LLM provider.</p><button type="button" disabled={!companyFitReady || !(selected.campaign.readinessSummary?.ready ?? 0) || !companyFitPending || promptDraftIsDirty || fitBusy} onClick={() => setConfirmationStage("company_fit")} className="rounded-lg bg-indigo-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">{fitBusy ? "Starting…" : selected.job?.stage === "company_fit" && ["queued", "running", "paused"].includes(selected.job.status) ? "Company fit in progress" : "Run company fit"}</button></div>
+            {!selected.campaign.readinessSummary && <p className="mt-2 text-xs text-amber-800">Confirm the evidence settings above and finish the check before starting company fit.</p>}
             {promptDraftIsDirty && <p className="mt-2 text-xs text-amber-700">Save prompt edits before starting company fit.</p>}
           </> : selected.job?.status !== "completed" ? <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">Company fit becomes available after preprocessing completes.</p> : <p className="mt-4 rounded-lg bg-slate-50 p-3 text-sm text-slate-500">No preprocessed leads are waiting for company fit.</p>}
           {fitNotice && <p className={`mt-3 text-xs ${fitNotice.includes("required") || fitNotice.includes("Could not") || fitNotice.includes("Configure") ? "text-rose-700" : "text-emerald-700"}`}>{fitNotice}</p>}
@@ -643,7 +670,9 @@ export default function Home() {
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 px-5 py-4">
             <div><h2 className="font-semibold">Prospect review</h2><p className="mt-1 text-xs text-slate-500">See why each company and contact matched. Review one page at a time.</p></div>
             <div className="flex flex-wrap gap-2">
-              {postFitComplete && <button type="button" aria-pressed={readyForOutreachOnly} onClick={() => { const next = !readyForOutreachOnly; setReadyForOutreachOnly(next); setCompanyFitFilter("all"); setTitleFitFilter("all"); setCampaignLeadsPage(0); }} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${readyForOutreachOnly ? "border-emerald-700 bg-emerald-700 text-white" : "border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"}`}>{readyForOutreachOnly ? "Showing contact-ready" : "Show contact-ready only"}</button>}
+              {postFitComplete && <button type="button" aria-pressed={readyForOutreachOnly} onClick={() => { const next = !readyForOutreachOnly; setReadyForOutreachOnly(next); setDomainReviewOnly(false); setReadinessFilter("all"); setCompanyFitFilter("all"); setTitleFitFilter("all"); setCampaignLeadsPage(0); }} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${readyForOutreachOnly ? "border-emerald-700 bg-emerald-700 text-white" : "border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"}`}>{readyForOutreachOnly ? "Showing contact-ready" : "Show contact-ready only"}</button>}
+              <button type="button" aria-pressed={domainReviewOnly} onClick={() => { setDomainReviewOnly(!domainReviewOnly); setReadyForOutreachOnly(false); setReadinessFilter("all"); setCompanyFitFilter("all"); setTitleFitFilter("all"); setCampaignLeadsPage(0); setCampaignLeads([]); }} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${domainReviewOnly ? "border-amber-600 bg-amber-100 text-amber-900" : "border-slate-200 bg-white text-slate-700"}`}>Domains needing review</button>
+              <select aria-label="Filter by evidence readiness" value={readinessFilter} onChange={(event) => { setDomainReviewOnly(false); setReadyForOutreachOnly(false); setReadinessFilter(event.target.value); setCampaignLeadsPage(0); setCampaignLeads([]); }} className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"><option value="all">Evidence: All</option><option value="needs_review">Evidence: Needs review</option><option value="ready">Evidence: Sufficient</option><option value="unreviewed">Evidence: Not checked</option></select>
               <select aria-label="Filter by company fit" value={companyFitFilter} onChange={(event) => { setReadyForOutreachOnly(false); setCompanyFitFilter(event.target.value); setCampaignLeadsPage(0); }} className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"><option value="all">Company Fit: All</option><option value="fit">Company Fit: Fit</option><option value="no_fit">Company Fit: No fit</option><option value="pending">Company Fit: Pending</option><option value="dropped">Company Fit: Dropped</option></select>
               <select aria-label="Filter by title fit" value={titleFitFilter} onChange={(event) => { setReadyForOutreachOnly(false); setTitleFitFilter(event.target.value); setCampaignLeadsPage(0); }} className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"><option value="all">Title Fit: All</option><option value="fit">Title Fit: Fit</option><option value="no_fit">Title Fit: No fit</option><option value="pending">Title Fit: Pending</option><option value="dropped">Title Fit: Dropped</option></select>
               {postFitComplete && <a href={`${apiUrl}/api/campaigns/${selected.campaign.id}/qualified-leads.csv`} className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white">Export ready list</a>}
@@ -654,10 +683,10 @@ export default function Home() {
             {campaignLeadsBusy && campaignLeads.length === 0 ? <tr><td colSpan={6} className="px-5 py-10 text-center text-sm text-slate-500">Loading prospects…</td></tr> : campaignLeads.length === 0 ? <tr><td colSpan={6} className="px-5 py-10 text-center text-sm text-slate-500">No prospects match this view. Clear a filter or check another fit stage.</td></tr> : campaignLeads.map((lead) => <tr key={lead.id} className="align-top hover:bg-slate-50/70">
               <td className="px-5 py-3"><p className="font-medium text-slate-800">{lead.fullName ?? lead.firstName ?? "Name unavailable"}</p><p className="mt-1 text-xs text-slate-500">{lead.title ?? "Title unavailable"}</p></td>
               <td className="px-4 py-3"><p className="font-medium text-slate-700">{lead.company ?? "Company unavailable"}</p><p className="mt-1 text-xs text-slate-500">{lead.companyDomain ?? ""}</p></td>
-              <td className="max-w-[260px] px-4 py-3"><FitBadge value={lead.companyFit} /><p className="mt-1.5 line-clamp-3 text-xs leading-5 text-slate-600">{lead.companyFitReason ?? (lead.companyFit === "pending" ? "Company has not been reviewed yet." : "No explanation was saved.")}</p></td>
+              <td className="max-w-[260px] px-4 py-3"><FitBadge value={lead.companyFit} /><p className="mt-1.5 line-clamp-3 text-xs leading-5 text-slate-600">{lead.readinessStatus === "needs_review" && lead.companyFit === "pending" ? `Needs evidence: ${lead.missingFields.map((field) => evidenceLabels[field] ?? field).join(", ")}` : lead.companyFitReason ?? (lead.companyFit === "pending" ? "Company has not been reviewed yet." : "No explanation was saved.")}</p></td>
               <td className="max-w-[260px] px-4 py-3"><FitBadge value={lead.titleFit} /><p className="mt-1.5 line-clamp-3 text-xs leading-5 text-slate-600">{lead.titleFitReason ?? (lead.titleFit === "pending" ? "Role has not been reviewed yet." : "No explanation was saved.")}</p></td>
               <td className="px-4 py-3 text-slate-700">{lead.email ?? "Email unavailable"}</td>
-              <td className="px-4 py-3 text-xs text-slate-600">{lead.dropReason ? <span className="font-medium capitalize text-rose-700">{lead.dropReason.replaceAll("_", " ")}</span> : postFitComplete ? <span className="font-medium text-emerald-700">Ready for outreach</span> : <span>Not checked yet</span>}</td>
+              <td className="px-4 py-3"><DomainReview apiUrl={apiUrl} campaignId={selected.campaign.id} leadId={lead.id} companyDomain={lead.companyDomain} status={lead.domainCheckStatus} reason={lead.domainCheckReason} checked={lead.postFitChecked} eligible={lead.companyFit === "fit" && lead.titleFit === "fit"} dropReason={lead.dropReason} /></td>
             </tr>)}
           </tbody></table></div>
           <div className="flex items-center justify-between border-t border-slate-100 px-5 py-3 text-xs text-slate-500"><span>{campaignLeadsTotal ? `${campaignLeadsPage * 25 + 1}–${Math.min(campaignLeadsPage * 25 + campaignLeads.length, campaignLeadsTotal)} of ${campaignLeadsTotal.toLocaleString()}` : "0 prospects"}</span><div className="flex gap-2"><button disabled={campaignLeadsPage === 0} onClick={() => setCampaignLeadsPage((page) => Math.max(0, page - 1))} className="rounded-md border border-slate-200 px-3 py-1.5 disabled:opacity-40">Previous</button><button disabled={(campaignLeadsPage + 1) * 25 >= campaignLeadsTotal} onClick={() => setCampaignLeadsPage((page) => page + 1)} className="rounded-md border border-slate-200 px-3 py-1.5 disabled:opacity-40">Next</button></div></div>
@@ -667,7 +696,7 @@ export default function Home() {
           <details className="border-b border-slate-100 px-4 py-3 sm:px-5"><summary className="cursor-pointer text-sm font-medium text-slate-700">Qualification prompts used</summary><div className="mt-3 space-y-3"><div><p className="text-xs font-semibold text-slate-500">Company fit</p><pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs leading-5">{selected.campaign.companyFitPrompt}</pre></div><div><p className="text-xs font-semibold text-slate-500">Title fit</p><pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs leading-5">{selected.campaign.titleFitPrompt}</pre></div></div></details>
           {qualifiedLeads.length === 0 ? <p className="px-5 py-10 text-center text-sm text-slate-500">No leads passed all qualification and data checks.</p> : <><div className="overflow-x-auto"><table className="w-full min-w-[680px] text-left text-sm"><thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-400"><tr><th className="px-5 py-3 font-semibold">Name</th><th className="px-4 py-3 font-semibold">Title</th><th className="px-4 py-3 font-semibold">Company</th><th className="px-4 py-3 font-semibold">Email</th></tr></thead><tbody className="divide-y divide-slate-100">{qualifiedLeads.map((lead) => <tr key={lead.id}><td className="px-5 py-3 font-medium text-slate-800">{lead.fullName ?? "—"}</td><td className="px-4 py-3 text-slate-600">{lead.title ?? "—"}</td><td className="px-4 py-3 text-slate-600">{lead.company ?? "—"}</td><td className="px-4 py-3 text-slate-600">{lead.email ?? "—"}</td></tr>)}</tbody></table></div><div className="flex items-center justify-between border-t border-slate-100 px-5 py-3 text-xs text-slate-500"><span>Showing {qualifiedTotal === 0 ? 0 : qualifiedPage * 25 + 1}–{Math.min(qualifiedPage * 25 + qualifiedLeads.length, qualifiedTotal)} of {qualifiedTotal.toLocaleString()}</span><div className="flex gap-2"><button type="button" disabled={qualifiedPage === 0} onClick={() => setQualifiedPage((page) => Math.max(0, page - 1))} className="rounded-md border border-slate-200 px-3 py-1.5 disabled:opacity-40">Previous</button><button type="button" disabled={(qualifiedPage + 1) * 25 >= qualifiedTotal} onClick={() => setQualifiedPage((page) => page + 1)} className="rounded-md border border-slate-200 px-3 py-1.5 disabled:opacity-40">Next</button></div></div></>}
         </div></details>}
-        {campaignTab === "overview" && <><h3 className="mt-7 font-semibold">Processing summary</h3><p className="mt-1 text-xs leading-5 text-slate-500">Counts update as each processing batch is saved.</p><div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">{[["Total imported leads", selected.campaign.counts?.imported ?? 0], ["Remaining after preprocessing", selected.campaign.counts?.remainingAfterPreprocessing ?? 0], ["Blank email drops", selected.campaign.counts?.blankEmailDropped ?? 0], ["Malformed email drops", selected.campaign.counts?.malformedEmailDropped ?? 0], ["Duplicate email drops", selected.campaign.counts?.duplicateEmailDropped ?? 0], ["Company fit", selected.campaign.counts?.companyFit ?? 0], ["Company no-fit", selected.campaign.counts?.companyNoFit ?? 0], ["Title fit", selected.campaign.counts?.titleFit ?? 0], ["Title no-fit", selected.campaign.counts?.titleNoFit ?? 0], ["Personal email drops", selected.campaign.counts?.personalEmailDropped ?? 0], ["Domain mismatch drops", selected.campaign.counts?.domainMismatchDropped ?? 0], ["Final qualified leads", selected.campaign.counts?.qualified ?? 0], ["CSV row errors", selected.campaign.counts?.importErrors ?? 0]].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-xl font-semibold">{Number(value).toLocaleString()}</p></div>)}</div>
+        {campaignTab === "overview" && <><h3 className="mt-7 font-semibold">Processing summary</h3><p className="mt-1 text-xs leading-5 text-slate-500">Counts update as each processing batch is saved.</p><div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">{[["Total imported leads", selected.campaign.counts?.imported ?? 0], ["Remaining after preprocessing", selected.campaign.counts?.remainingAfterPreprocessing ?? 0], ["Blank email drops", selected.campaign.counts?.blankEmailDropped ?? 0], ["Malformed email drops", selected.campaign.counts?.malformedEmailDropped ?? 0], ["Duplicate email drops", selected.campaign.counts?.duplicateEmailDropped ?? 0], ["Company fit", selected.campaign.counts?.companyFit ?? 0], ["Company no-fit", selected.campaign.counts?.companyNoFit ?? 0], ["Title fit", selected.campaign.counts?.titleFit ?? 0], ["Title no-fit", selected.campaign.counts?.titleNoFit ?? 0], ["Personal email drops", selected.campaign.counts?.personalEmailDropped ?? 0], ["Domain mismatch drops", selected.campaign.counts?.domainMismatchDropped ?? 0], ["Company domain unverified", selected.campaign.counts?.domainUnverified ?? 0], ["Held for more evidence", selected.campaign.readinessSummary?.review ?? 0], ["Final qualified leads", selected.campaign.counts?.qualified ?? 0], ["CSV row errors", selected.campaign.counts?.importErrors ?? 0]].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-xl font-semibold">{Number(value).toLocaleString()}</p></div>)}</div>
         <h3 className="mt-7 font-semibold">Import row errors</h3>{selected.importErrors.length === 0 ? <p className="mt-2 text-sm text-slate-500">No malformed CSV rows recorded.</p> : <ul className="mt-3 space-y-2">{selected.importErrors.map((error) => <li key={error.id} className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"><span className="font-semibold">Row {error.rowNumber ?? "?"}:</span> {error.message}</li>)}</ul>}</>}
       </div></section></div></div>}
       <AlertDialog.Root open={confirmationStage !== null} onOpenChange={(open) => { if (!open) setConfirmationStage(null); }}>

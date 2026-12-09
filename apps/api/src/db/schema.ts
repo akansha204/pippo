@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   index,
   integer,
@@ -11,6 +12,7 @@ import {
   timestamp,
   uuid,
 } from "drizzle-orm/pg-core";
+import type { CompanyEvidence, ReadinessConfig, ReadinessSummary } from "../readiness.js";
 
 export const campaignStatus = pgEnum("campaign_status", [
   "draft",
@@ -33,6 +35,7 @@ export const processingStage = pgEnum("processing_stage", [
   "import",
   "preprocessing",
   "prompt_generation",
+  "data_readiness",
   "company_fit",
   "title_fit",
   "post_fit_checks",
@@ -60,6 +63,8 @@ export type ProcessingCounts = {
   personalEmailDropped: number;
   domainMismatchDropped: number;
   qualified: number;
+  domainUnverified: number;
+  dataReadiness: number;
 };
 
 export const campaigns = pgTable("campaigns", {
@@ -70,6 +75,8 @@ export const campaigns = pgTable("campaigns", {
   icpText: text("icp_text"),
   companyFitPrompt: text("company_fit_prompt"),
   titleFitPrompt: text("title_fit_prompt"),
+  readinessConfig: jsonb("readiness_config").$type<ReadinessConfig>(),
+  readinessSummary: jsonb("readiness_summary").$type<ReadinessSummary>(),
   totalLeads: integer("total_leads").default(0).notNull(),
   counts: jsonb("counts").$type<Partial<ProcessingCounts>>(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
@@ -117,6 +124,13 @@ export const leads = pgTable(
     title: text("title"),
     company: text("company"),
     companyDomain: text("company_domain"),
+    companyEvidence: jsonb("company_evidence").$type<CompanyEvidence>(),
+    readinessStatus: text("readiness_status").$type<"unreviewed" | "ready" | "needs_review">().default("unreviewed").notNull(),
+    missingFields: jsonb("missing_fields").$type<string[]>().default([]).notNull(),
+    domainCheckStatus: text("domain_check_status").$type<"unverified" | "matched" | "mismatch">().default("unverified").notNull(),
+    domainCheckReason: text("domain_check_reason"),
+    domainCheckedAt: timestamp("domain_checked_at", { withTimezone: true }),
+    companyDomainSource: text("company_domain_source").$type<"uploaded_csv" | "user_provided">().default("uploaded_csv").notNull(),
     companyFit: fitStatus("company_fit").default("pending").notNull(),
     companyFitReason: text("company_fit_reason"),
     titleFit: fitStatus("title_fit").default("pending").notNull(),
@@ -130,6 +144,11 @@ export const leads = pgTable(
     uniqueIndex("leads_campaign_row_idx").on(table.campaignId, table.sourceRow),
     index("leads_campaign_email_idx").on(table.campaignId, table.email),
     index("leads_campaign_fit_idx").on(table.campaignId, table.companyFit, table.titleFit),
+    // Keep pending batch selection ordered without scanning completed or unready leads.
+    index("leads_pending_company_by_row_idx")
+      .on(table.campaignId, table.readinessStatus, table.sourceRow)
+      .where(sql`${table.companyFit} = 'pending' AND ${table.dropReason} IS NULL`),
+    index("leads_campaign_readiness_idx").on(table.campaignId, table.readinessStatus, table.sourceRow),
   ],
 );
 

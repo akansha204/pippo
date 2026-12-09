@@ -12,6 +12,8 @@ import { createDatabase } from "./db/index.js";
 import * as schema from "./db/schema.js";
 import { ImportWorker } from "./worker.js";
 import { generateQualificationPrompts } from "./prompts.js";
+import { registerReadinessRoutes } from "./readiness-routes.js";
+import { registerDomainRoutes } from "./domain-routes.js";
 import { readCsvHeaders } from "./empty-results.js";
 import { createCsvUploadUrl, deleteCsvObject, getCsvObjectSize, isCsvObjectKey, openCsvObject, promoteCsvObject } from "./storage.js";
 
@@ -95,6 +97,9 @@ app.delete("/api/uploads/csv", async (c) => {
     return c.json({ error: "Could not remove the incomplete CSV upload." }, 503);
   }
 });
+
+registerReadinessRoutes(app, db);
+registerDomainRoutes(app, db);
 
 app.get("/api/campaigns", async (c) => {
   const rows = await db.select().from(schema.campaigns).orderBy(desc(schema.campaigns.createdAt));
@@ -230,13 +235,18 @@ app.get("/api/campaigns/:id/leads", async (c) => {
   const offset = Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0;
   const companyFit = c.req.query("companyFit");
   const titleFit = c.req.query("titleFit");
+  const readiness = c.req.query("readiness");
+  const domainReview = c.req.query("domainReview") === "true";
   const readyForOutreach = c.req.query("readyForOutreach") === "true";
   const where = and(
     eq(schema.leads.campaignId, campaignId),
+    ...(domainReview ? [eq(schema.leads.postFitChecked, true), eq(schema.leads.domainCheckStatus, "unverified"), isNull(schema.leads.dropReason)] : []),
+    ...(["ready", "needs_review", "unreviewed"].includes(readiness ?? "") ? [eq(schema.leads.readinessStatus, readiness as "ready" | "needs_review" | "unreviewed")] : []),
     ...(readyForOutreach ? [
       eq(schema.leads.companyFit, "fit" as const),
       eq(schema.leads.titleFit, "fit" as const),
       eq(schema.leads.postFitChecked, true),
+      eq(schema.leads.domainCheckStatus, "matched"),
       isNull(schema.leads.dropReason),
     ] : []),
     ...(companyFit && ["fit", "no_fit", "pending", "dropped"].includes(companyFit) ? [eq(schema.leads.companyFit, companyFit as "fit" | "no_fit" | "pending" | "dropped")] : []),
@@ -257,6 +267,13 @@ app.get("/api/campaigns/:id/leads", async (c) => {
     titleFit: schema.leads.titleFit,
     titleFitReason: schema.leads.titleFitReason,
     dropReason: schema.leads.dropReason,
+    readinessStatus: schema.leads.readinessStatus,
+    missingFields: schema.leads.missingFields,
+    postFitChecked: schema.leads.postFitChecked,
+    domainCheckStatus: schema.leads.domainCheckStatus,
+    domainCheckReason: schema.leads.domainCheckReason,
+    domainCheckedAt: schema.leads.domainCheckedAt,
+    companyDomainSource: schema.leads.companyDomainSource,
   }).from(schema.leads).where(where).orderBy(schema.leads.sourceRow).limit(limit).offset(offset);
   return c.json({ leads, total: Number(total.count), limit, offset });
 });
@@ -336,45 +353,51 @@ app.post("/api/campaigns/:id/company-fit", async (c) => {
     return c.json({ error: "Configure LLM_API_KEY and LLM_MODEL in the API environment to run company fit." }, 503);
   }
   const campaignId = c.req.param("id");
-  const [campaign] = await db.select({
-    id: schema.campaigns.id,
-    companyFitPrompt: schema.campaigns.companyFitPrompt,
-  }).from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)).limit(1);
-  if (!campaign) return c.json({ error: "Campaign not found." }, 404);
-  if (!campaign.companyFitPrompt?.trim()) return c.json({ error: "Save a company-fit prompt before running company fit." }, 409);
-  const [activeJob] = await db.select({ id: schema.processingJobs.id })
-    .from(schema.processingJobs).where(and(
-      eq(schema.processingJobs.campaignId, campaignId),
-      sql`${schema.processingJobs.status} in ('queued', 'running', 'paused')`,
-    )).limit(1);
-  if (activeJob) return c.json({ error: "A campaign job is already queued or running." }, 409);
-  const [preprocessing] = await db.select({ id: schema.processingJobs.id })
-    .from(schema.processingJobs).where(and(
-      eq(schema.processingJobs.campaignId, campaignId),
-      eq(schema.processingJobs.stage, "completed"),
-      eq(schema.processingJobs.status, "completed"),
-    )).orderBy(desc(schema.processingJobs.createdAt)).limit(1);
-  if (!preprocessing) return c.json({ error: "Company fit is available after CSV preprocessing completes." }, 409);
-  const [pending] = await db.select({ count: sql<number>`count(*)::int` }).from(schema.leads)
-    .where(and(
-      eq(schema.leads.campaignId, campaignId),
-      eq(schema.leads.companyFit, "pending"),
-      sql`${schema.leads.dropReason} is null`,
-    ));
-  const totalRows = Number(pending.count);
-  if (!totalRows) return c.json({ error: "There are no unclassified leads ready for company fit." }, 409);
-  const [job] = await db.insert(schema.processingJobs).values({
-    campaignId,
-    status: "queued",
-    stage: "company_fit",
-    batchSize: 10,
-    totalRows,
-    lastCompletedRow: 0,
-    counts: {},
-  }).returning();
-  await db.update(schema.campaigns).set({ status: "queued", updatedAt: new Date() })
-    .where(eq(schema.campaigns.id, campaignId));
-  return c.json({ job }, 202);
+  return db.transaction(async (tx) => {
+    const [campaign] = await tx.select({
+      id: schema.campaigns.id,
+      companyFitPrompt: schema.campaigns.companyFitPrompt,
+      readinessConfig: schema.campaigns.readinessConfig,
+      readinessSummary: schema.campaigns.readinessSummary,
+    }).from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)).for("update");
+    if (!campaign) return c.json({ error: "Campaign not found." }, 404);
+    if (!campaign.companyFitPrompt?.trim()) return c.json({ error: "Save a company-fit prompt before running company fit." }, 409);
+    const [activeJob] = await tx.select({ id: schema.processingJobs.id })
+      .from(schema.processingJobs).where(and(
+        eq(schema.processingJobs.campaignId, campaignId),
+        sql`${schema.processingJobs.status} in ('queued', 'running', 'paused')`,
+      )).limit(1);
+    if (activeJob) return c.json({ error: "A campaign job is already queued or running." }, 409);
+    const [preprocessing] = await tx.select({ id: schema.processingJobs.id })
+      .from(schema.processingJobs).where(and(
+        eq(schema.processingJobs.campaignId, campaignId),
+        eq(schema.processingJobs.stage, "completed"),
+        eq(schema.processingJobs.status, "completed"),
+      )).orderBy(desc(schema.processingJobs.createdAt)).limit(1);
+    if (!preprocessing) return c.json({ error: "Company fit is available after CSV preprocessing completes." }, 409);
+    if (!campaign.readinessConfig || !campaign.readinessSummary?.complete) return c.json({ error: "Confirm column mapping and finish the company evidence check before scoring." }, 409);
+    const [pending] = await tx.select({ count: sql<number>`count(*)::int` }).from(schema.leads)
+      .where(and(
+        eq(schema.leads.campaignId, campaignId),
+        eq(schema.leads.companyFit, "pending"),
+        eq(schema.leads.readinessStatus, "ready"),
+        sql`${schema.leads.dropReason} is null`,
+      ));
+    const totalRows = Number(pending.count);
+    if (!totalRows) return c.json({ error: "No pending leads have the required company evidence. Review missing fields or adjust the confirmed mapping." }, 409);
+    const [job] = await tx.insert(schema.processingJobs).values({
+      campaignId,
+      status: "queued",
+      stage: "company_fit",
+      batchSize: 10,
+      totalRows,
+      lastCompletedRow: 0,
+      counts: {},
+    }).returning();
+    await tx.update(schema.campaigns).set({ status: "queued", updatedAt: new Date() })
+      .where(eq(schema.campaigns.id, campaignId));
+    return c.json({ job }, 202);
+  });
 });
 
 app.post("/api/campaigns/:id/title-fit", async (c) => {
@@ -508,6 +531,7 @@ app.get("/api/campaigns/:id/qualified-leads", async (c) => {
     eq(schema.leads.companyFit, "fit"),
     eq(schema.leads.titleFit, "fit"),
     eq(schema.leads.postFitChecked, true),
+    eq(schema.leads.domainCheckStatus, "matched"),
     sql`${schema.leads.dropReason} is null`,
   );
   const [total] = await db.select({ count: sql<number>`count(*)::int` })
@@ -547,6 +571,7 @@ app.get("/api/campaigns/:id/qualified-leads.csv", async (c) => {
     eq(schema.leads.companyFit, "fit"),
     eq(schema.leads.titleFit, "fit"),
     eq(schema.leads.postFitChecked, true),
+    eq(schema.leads.domainCheckStatus, "matched"),
     sql`${schema.leads.dropReason} is null`,
   );
   const headerRows = await db.selectDistinct({
